@@ -10,7 +10,7 @@
 import { apiJson } from "./api";
 import { h } from "./dom";
 import { deviceClass } from "./mobile";
-import { STATS_INTERVALS, loadStatsPrefs, saveStatsPrefs, type StatsPrefs } from "./sysviz";
+import { STATS_INTERVALS, fmtBytes, loadStatsPrefs, saveStatsPrefs, type StatsPrefs } from "./sysviz";
 
 interface SessionsConfig {
   boot_sticky: number;
@@ -19,7 +19,30 @@ interface SessionsConfig {
   idle_stop_other_min: number;
   /** Absent from an older backend. */
   auto_update?: boolean;
+  archive_sticky_days?: number;
+  archive_other_days?: number;
+  archive_folders?: boolean;
+  archive_hour?: number;
 }
+
+interface ArchiveItem {
+  path: string;
+  name: string;
+  sessions: string[];
+  sticky: boolean;
+  last_used: number | null;
+  size: number | null;
+  archive: { state: string | null; at?: number; bytes?: number | null; freed?: number | null;
+    job?: { kind: string; phase: string; pct: number | null; error: string | null; finished: number | null } | null } | null;
+  blocked: string | null;
+  auto_days: number;
+  due: boolean;
+}
+
+interface ArchiveOverview { available: boolean; configured: boolean; keep_days: number; items: ArchiveItem[] }
+
+const ARCHIVE_DAYS: Array<[string, string]> = [["0", "never"], ["14", "2 weeks"], ["30", "30 days"],
+  ["60", "60 days"], ["90", "90 days"], ["180", "6 months"], ["365", "1 year"]];
 
 
 function section(title: string): { sec: HTMLElement; rows: HTMLElement } {
@@ -119,6 +142,11 @@ export function buildSessionsSection(): HTMLElement {
   const otherIdle = select([["0", "never"], ["15", "15 min"], ["30", "30 min"], ["60", "1 h"], ["120", "2 h"],
     ["240", "4 h"], ["480", "8 h"], ["1440", "1 day"]], "120");
   const autoUpdate = checkbox(false);
+  const archSticky = select(ARCHIVE_DAYS, "0");
+  const archOther = select(ARCHIVE_DAYS, "0");
+  const archFolders = checkbox(false);
+  const archHour = select(Array.from({ length: 24 }, (_, i): [string, string] =>
+    [String(i), `${String(i).padStart(2, "0")}:00`]), "2");
   rows.append(
     row("Start at boot · sticky", "the most recently used sticky sessions; the rest resume when opened", bootSticky),
     row("Start at boot · other", "the most recently used non-sticky sessions", bootOther),
@@ -127,6 +155,12 @@ export function buildSessionsSection(): HTMLElement {
     row("Keep Claude Code up to date",
       "restart an idle session whose Claude is older than the installed version, on the same conversation",
       autoUpdate),
+    row("Archive sticky projects unused for", "moved to the archive directory; restored when the session is opened",
+      archSticky),
+    row("Archive other projects unused for", "", archOther),
+    row("Archive folders without a session too", "the other folders next to your projects, by when a file in "
+      + "them was last read or changed", archFolders),
+    row("Archive at", "the server's clock; one project at a time", archHour),
   );
   sec.append(h("p", "modal__note",
     "Idle means completely idle: no terminal attached, no output or input, Claude not working, "
@@ -157,6 +191,19 @@ export function buildSessionsSection(): HTMLElement {
     bootSticky.value = String(cfg.boot_sticky);
     bootOther.value = String(cfg.boot_other);
     autoUpdate.checked = cfg.auto_update === true;
+    const setDays = (sel: HTMLSelectElement, days: number | undefined): void => {
+      const v = String(days ?? 0);
+      if (![...sel.options].some((o) => o.value === v)) {
+        const o = h("option", undefined, `${v} days`);
+        o.value = v;
+        sel.append(o);
+      }
+      sel.value = v;
+    };
+    setDays(archSticky, cfg.archive_sticky_days);
+    setDays(archOther, cfg.archive_other_days);
+    archFolders.checked = cfg.archive_folders === true;
+    archHour.value = String(cfg.archive_hour ?? 2);
     const setSel = (s: HTMLSelectElement, minutes: number): void => {
       const v = String(minutes);
       if (![...s.options].some((o) => o.value === v)) {
@@ -191,6 +238,10 @@ export function buildSessionsSection(): HTMLElement {
           idle_stop_sticky_min: parseInt(stickyIdle.value, 10) || 0,
           idle_stop_other_min: parseInt(otherIdle.value, 10) || 0,
           auto_update: autoUpdate.checked,
+          archive_sticky_days: parseInt(archSticky.value, 10) || 0,
+          archive_other_days: parseInt(archOther.value, 10) || 0,
+          archive_folders: archFolders.checked,
+          archive_hour: parseInt(archHour.value, 10) || 0,
         }),
       });
       fill(next);
@@ -202,5 +253,100 @@ export function buildSessionsSection(): HTMLElement {
       saveBtn.disabled = false;
     }
   });
+  return sec;
+}
+
+
+// "archive" (Sessions tab): every project folder with its archive state,
+// what tonight's pass would take, and Archive / Restore for each. A folder
+// that can't be archived says why (something runs in it, another git
+// checkout depends on it).
+export function buildArchiveSection(): HTMLElement {
+  const { sec, rows } = section("archive");
+  const intro = h("p", "modal__note", "");
+  rows.before(intro);
+  const list = h("div", "arch");
+  rows.replaceWith(list);
+  const status = h("p", "modal__status");
+  sec.append(status);
+  let timer: number | null = null;
+
+  const act = async (what: string, path: string): Promise<void> => {
+    status.classList.remove("modal__status--error");
+    status.textContent = "";
+    try {
+      await apiJson(`/api/archive/${what}`, { method: "POST", body: JSON.stringify({ path }) });
+    } catch (err) {
+      status.textContent = `${what} failed: ${(err as Error).message}`;
+      status.classList.add("modal__status--error");
+    }
+    void refresh();
+  };
+
+  const stateText = (it: ArchiveItem): string => {
+    const job = it.archive?.job;
+    if (job && !job.finished) {
+      return `${job.kind === "archive" ? "archiving" : "restoring"}\u2026 ${job.pct ?? 0}% (${job.phase})`;
+    }
+    if (job?.error) return `${job.kind === "archive" ? "not archived" : "restore failed"}: ${job.error}`;
+    if (it.archive?.state) {
+      const when = it.archive.at ? new Date(it.archive.at * 1000).toLocaleDateString() : "";
+      return `archived ${when} \u00b7 ${fmtBytes(it.archive.freed ?? it.archive.bytes ?? null)}`;
+    }
+    if (it.blocked) return `can't be archived: ${it.blocked}`;
+    if (it.due) return "tonight's pass will try it";
+    return it.auto_days ? `kept until unused for ${it.auto_days} days` : "";
+  };
+
+  const render = (data: ArchiveOverview): void => {
+    list.replaceChildren();
+    if (!data.configured) {
+      intro.textContent = "Archiving moves a project you haven't used for a while to another disk or a mounted "
+        + "share, and brings it back when its session is opened. It is off: set CCPIPE_ARCHIVE_DIR on the "
+        + "server to turn it on (see the configuration guide).";
+      return;
+    }
+    intro.textContent = data.available
+      ? "A project's files, and Claude's conversations for it, are packed into the archive directory, checked "
+        + "there, and only then removed here. Opening its session restores it first. "
+        + `A restored project's copy is kept for ${data.keep_days} days.`
+      : "An archive directory is set, but tar or zstd is missing on the server.";
+    const items = [...data.items].sort((a, b) => (b.size ?? 0) - (a.size ?? 0));
+    for (const it of items) {
+      const r = h("div", "arch__row");
+      const main = h("div", "arch__main");
+      const used = it.last_used ? `used ${new Date(it.last_used * 1000).toLocaleDateString()}` : "no session";
+      main.append(
+        h("div", "arch__name", it.name + (it.sticky ? " \u00b7 sticky" : "")),
+        h("div", "arch__meta", [fmtBytes(it.size), used, stateText(it)].filter((x) => x && x !== "\u2014").join(" \u00b7 ")),
+      );
+      main.title = it.path;
+      r.append(main);
+      const job = it.archive?.job;
+      const busy = !!job && !job.finished;
+      const btn = h("button", "btn btn--ghost", busy ? "cancel" : it.archive?.state ? "restore" : "archive");
+      btn.type = "button";
+      btn.disabled = !busy && !it.archive?.state && !!it.blocked;
+      btn.addEventListener("click", () => {
+        void act(busy ? "cancel" : it.archive?.state ? "restore" : "archive", it.path);
+      });
+      r.append(btn);
+      list.append(r);
+    }
+    const moving = data.items.some((it) => it.archive?.job && !it.archive.job.finished);
+    if (moving && timer === null && sec.isConnected) {
+      timer = window.setTimeout(() => { timer = null; void refresh(); }, 2000);
+    }
+  };
+
+  const refresh = async (): Promise<void> => {
+    try {
+      render(await apiJson<ArchiveOverview>("/api/archive"));
+    } catch {
+      intro.textContent = "";                    // an older backend: no archive
+      sec.hidden = true;
+    }
+  };
+  void refresh();
   return sec;
 }

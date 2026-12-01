@@ -79,6 +79,7 @@ backend/
       tts.py           /api/tts/* (voices, config, speak, preview)
       mic.py           /api/mic/config (voice-input timing knobs)
       system.py        /api/system (host + per-session resource use)
+      archive.py       /api/archive (project folders, archive / restore)
       static.py        /, /view (Markdown viewer), /history (conversation
                        view), /manifest.webmanifest, /sw.js, icons
     fs_zip.py          Folder → streamed .zip: fd-based no-symlink walk,
@@ -116,6 +117,8 @@ backend/
                        conversation id, stopped / why
     lifecycle.py       Resume / stop / forget, which sessions start at
                        boot, and the careful idle auto-stop
+    archive.py         Cold projects to the archive directory and back:
+                       scan, pack, prove the copy, remove; the nightly pass
     claude_update.py   Sessions whose Claude is older than the installed
                        Claude Code: the picker's mark, and the restart
                        (by hand or when idle) that must not cost anything

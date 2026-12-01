@@ -78,6 +78,7 @@ class MicConfig:
 
 BOOT_MAX = 32                       # = tmux.MAX_SESSIONS
 IDLE_MAX_MIN = 30 * 24 * 60         # 30 days
+ARCHIVE_MAX_DAYS = 3650
 
 
 def _idle_minutes(v: Any, default: int) -> int:
@@ -108,6 +109,14 @@ class SessionsConfig:
         lives only in the running Claude.
     """
     auto_update: bool = False
+    # Archiving (archive.py): move a project nobody has used for this many
+    # days to the archive directory; 0 = never. ``archive_folders``: also
+    # the folders next to the sessions' that have no session. The nightly
+    # pass runs in ``archive_hour`` (the host's clock).
+    archive_sticky_days: int = 0
+    archive_other_days: int = 0
+    archive_folders: bool = False
+    archive_hour: int = 2
     boot_sticky: int = 5
     boot_other: int = 0
     idle_stop_other_min: int = 120
@@ -124,6 +133,15 @@ class SessionsConfig:
             except (TypeError, ValueError):
                 pass
         c.auto_update = d.get("auto_update") is True
+        c.archive_folders = d.get("archive_folders") is True
+        for k, top in (("archive_sticky_days", ARCHIVE_MAX_DAYS), ("archive_other_days", ARCHIVE_MAX_DAYS),
+                       ("archive_hour", 23)):
+            try:
+                n = int(d.get(k, getattr(c, k)))
+            except (TypeError, ValueError):
+                continue
+            # Under a week is a slip of the finger, not a policy.
+            setattr(c, k, max(0, min(top, n)) if k == "archive_hour" else (0 if n <= 0 else max(7, min(top, n))))
         c.idle_stop_other_min = _idle_minutes(d.get("idle_stop_other_min", c.idle_stop_other_min),
                                               c.idle_stop_other_min)
         c.idle_stop_sticky_min = _idle_minutes(d.get("idle_stop_sticky_min", c.idle_stop_sticky_min),

@@ -95,7 +95,37 @@ type StoppedInfo = {
   /** Never ran Claude: it resumes as a plain shell. */
   shell?: boolean;
   disk: number | null;
+  /** Its project is in the archive, or on its way there or back. */
+  archive?: ArchiveInfo | null;
+  /** This host can archive projects (an archive directory is set up). */
+  can_archive?: boolean;
 };
+
+type ArchiveJob = { kind: "archive" | "restore"; phase: string; pct: number | null; error: string | null;
+  finished: number | null };
+type ArchiveInfo = {
+  /** "archived", or in between: "removing" | "restoring" | "finishing"; null = not archived (a job only). */
+  state: string | null;
+  at?: number; bytes?: number | null; freed?: number | null;
+  job?: ArchiveJob | null;
+};
+
+/** What a stopped session's row says about its archive, if anything. */
+function archiveText(a: ArchiveInfo | null | undefined): string | null {
+  if (!a) return null;
+  const job = a.job;
+  if (job && !job.finished) {
+    const pct = job.pct === null ? "" : ` ${job.pct}%`;
+    return job.kind === "archive" ? `archiving\u2026${pct} (${job.phase})` : `restoring from the archive\u2026${pct}`;
+  }
+  if (job?.error) return `${job.kind === "archive" ? "not archived" : "restore failed"}: ${job.error}`;
+  if (a.state) {
+    const size = a.freed ? `${fmtBytes(a.freed)} freed` : a.bytes ? fmtBytes(a.bytes) : "";
+    return [`archived${a.at ? ` ${dateTime(a.at)}` : ""}`, size, "restored when opened"]
+      .filter(Boolean).join(" \u00b7 ");
+  }
+  return null;
+}
 
 type ClaudeSession = {
   id: string;
@@ -854,7 +884,34 @@ export function renderSessionPicker(
           ? "Start it again in its directory, on the conversation it was on"
           : "Start it again in its directory, on that directory's latest conversation";
       resumeItem.addEventListener("click", (e) => { e.stopPropagation(); closeMenu(); void resumeAndOpen(s.name); });
-      menu.append(resumeItem, forgetItem);
+      menu.append(resumeItem);
+      const arch = stopped.archive;
+      const busy = !!arch?.job && !arch.job.finished;
+      const post = (what: string): Promise<unknown> => apiJson(`/api/archive/${what}`,
+        { method: "POST", body: JSON.stringify({ path: stopped.cwd }) });
+      const plain = (label: string, title: string, what: string): void => {
+        const b = menuItem(label);
+        b.title = title;
+        b.addEventListener("click", async (e) => {
+          e.stopPropagation();
+          closeMenu();
+          try { await post(what); } catch (err) { showError(`${label} failed: ${(err as Error).message}`); }
+          void load("full");
+        });
+        menu.append(b);
+      };
+      if (busy) {
+        plain(arch!.job!.kind === "archive" ? "cancel archiving" : "cancel restore",
+          "Stop it; nothing is lost either way", "cancel");
+      } else if (arch?.state) {
+        plain("restore project", "Bring its files back from the archive without opening the session", "restore");
+      } else if (stopped.can_archive) {
+        menu.append(confirmItem("archive project",
+          "Move its files (and Claude's conversations for it) to the archive to free disk space. "
+          + "They are checked there before anything is removed here, and come back when the session is opened",
+          () => post("archive")));
+      }
+      menu.append(forgetItem);
     } else {
       const openItem = menuItem("open");
       const renameItem = menuItem("rename");
@@ -942,12 +999,24 @@ export function renderSessionPicker(
   // Resume a stopped session (same directory, same conversation), then open
   // it. Opening alone would also resume it, but this way a problem (its
   // directory is gone, the session limit) is shown here.
+  // Sessions the user opened while their project was archived.
+  const openWhenRestored = new Set<string>();
+  let archiveTimer: number | null = null;
   const resumeAndOpen = async (name: string): Promise<void> => {
     const el = inner.querySelector<HTMLElement>(`.sess[data-name="${CSS.escape(name)}"]`);
     el?.classList.add("is-resuming");
     showError("");
     try {
-      await apiJson(`/api/sessions/${encodeURIComponent(name)}/resume`, { method: "POST" });
+      const r = await apiJson<{ restoring?: boolean }>(
+        `/api/sessions/${encodeURIComponent(name)}/resume`, { method: "POST" });
+      if (r.restoring) {
+        // Its project is coming back from the archive: the row shows the
+        // progress, and it opens when that is done (see load()).
+        el?.classList.remove("is-resuming");
+        openWhenRestored.add(name);
+        void load("full");
+        return;
+      }
       onPick(name);
     } catch (err) {
       el?.classList.remove("is-resuming");
@@ -1085,8 +1154,14 @@ export function renderSessionPicker(
     }
 
     // Never `hidden`: in the list views it holds a grid column even empty.
+    const archived = stopped ? archiveText(stopped.archive) : null;
+    if (stopped?.archive?.state) {
+      const b = h("span", "sess__badge sess__badge--archived", "archived");
+      b.title = "Its files are in the archive; opening the session brings them back first";
+      titleRow.append(b);
+    }
     const taskText = stopped
-      ? `${STOP_REASON[stopped.stop_reason]} · resumes ${
+      ? archived ?? `${STOP_REASON[stopped.stop_reason]} · resumes ${
         stopped.shell ? "as a shell" : stopped.conversation ? "its conversation" : "the latest conversation"}`
       : task.text ?? "";
     const taskEl = h("div", "sess__task", taskText);
@@ -1378,6 +1453,19 @@ export function renderSessionPicker(
     sessions = fresh;
     stopped = Array.isArray(rem) ? rem : [];
     loaded = true;
+    // While something is being archived or restored, look again soon; and
+    // open the sessions that were waiting for their project to come back.
+    const moving = stopped.some((st) => st.archive?.job && !st.archive.job.finished);
+    if (moving && archiveTimer === null) {
+      archiveTimer = window.setTimeout(() => { archiveTimer = null; void load("soft"); }, 2000);
+    }
+    for (const name of [...openWhenRestored]) {
+      const st = stopped.find((x) => x.name === name);
+      if (st?.archive?.job && !st.archive.job.finished) continue;
+      openWhenRestored.delete(name);
+      if (st?.archive?.job?.error) showError(`couldn't restore ${name}: ${st.archive.job.error}`);
+      else if (st && !st.archive?.state) void resumeAndOpen(name);
+    }
     const mem = sessions.reduce((t, s) => t + (s.mem ?? 0), 0);
     sysPanel.setSessionsMem(sessions.some((s) => s.mem != null) ? mem : null, sessions.length);
     render(mode === "full");
@@ -1526,6 +1614,7 @@ export function renderSessionPicker(
     if (!document.hidden) void load("soft");
   }, REFRESH_MS);
   cleanups.push(() => clearInterval(refreshTimer));
+  cleanups.push(() => { if (archiveTimer !== null) clearTimeout(archiveTimer); });
 
   function teardown(): void {
     for (const fn of cleanups.splice(0)) {

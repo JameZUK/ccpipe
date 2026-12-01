@@ -21,11 +21,11 @@ from pathlib import Path
 from typing import Any, Literal
 
 from fastapi import APIRouter, HTTPException, Request
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 from .. import config as app_config
-from .. import (attention, claude_update, drafts, lifecycle, plan_usage, priority, session_meta, sticky,
+from .. import (archive, attention, claude_update, drafts, lifecycle, plan_usage, priority, session_meta, sticky,
                 sysstats, tmux, tmux_ui)
 from . import layouts
 from ..auth import AuthDep, CsrfDep, SameOriginDep
@@ -126,10 +126,18 @@ class StoppedSessionInfo(BaseModel):
     # Never seen running Claude: it resumes as a plain shell.
     shell: bool = False
     disk: int | None = None
+    # Its project is in the archive, or on its way there or back
+    # (archive.py): {"state", "at", "bytes", "freed", "job": {...}}.
+    archive: dict[str, Any] | None = None
+    can_archive: bool = False
 
 
 class SessionsConfigBody(BaseModel):
     auto_update: bool | None = None
+    archive_sticky_days: int | None = Field(default=None, ge=0, le=app_config.ARCHIVE_MAX_DAYS)
+    archive_other_days: int | None = Field(default=None, ge=0, le=app_config.ARCHIVE_MAX_DAYS)
+    archive_folders: bool | None = None
+    archive_hour: int | None = Field(default=None, ge=0, le=23)
     boot_sticky: int | None = Field(default=None, ge=0, le=app_config.BOOT_MAX)
     boot_other: int | None = Field(default=None, ge=0, le=app_config.BOOT_MAX)
     # 0 = never; otherwise 15 min .. 30 days (clamped).
@@ -290,6 +298,13 @@ async def create_session(body: CreateSessionBody) -> SessionInfo:
         # /api/fs root so this surface matches the rest of the app.
         _enforce_fs_jail(resolved)
         cwd = str(resolved)
+        if archive.is_archived(cwd):
+            raise HTTPException(status_code=409, detail="that folder is archived: open its session, "
+                                "or restore it first (Settings → Sessions)")
+        try:
+            archive.release_for_use(cwd)
+        except archive.ArchiveError as exc:
+            raise HTTPException(status_code=409, detail=str(exc))
 
     if body.resumeSessionId:
         if not _UUID_RE.match(body.resumeSessionId):
@@ -401,18 +416,23 @@ async def remembered_sessions() -> list[StoppedSessionInfo]:
             opened=m.get("opened", 0), stopped=m.get("stopped", 0),
             stop_reason=m.get("stop_reason", "gone"), cwd=cwd,
             conversation=bool(m.get("claude")), shell=bool(m.get("shell")),
-            disk=sysstats.project_size(cwd)))
+            disk=sysstats.project_size(cwd), archive=archive.info(cwd),
+            can_archive=archive.available()))
     out.sort(key=lambda i: max(i.opened, i.stopped, i.created), reverse=True)
     return out
 
 
 @router.post("/api/sessions/{name}/resume", response_model=SessionInfo,
              dependencies=[AuthDep, CsrfDep])
-async def resume_session(name: str) -> SessionInfo:
+async def resume_session(name: str) -> Any:
     name = _lifecycle_name(name)
     try:
         await lifecycle.resume(name)
     except lifecycle.LifecycleError as exc:
+        if exc.status == 202:
+            # Its project is coming back from the archive: started, not
+            # done. The list shows the progress and asks again.
+            return JSONResponse(status_code=202, content={"restoring": True, "detail": exc.detail})
         raise HTTPException(status_code=exc.status, detail=exc.detail)
     info = await _session_info(name)
     if info is None:

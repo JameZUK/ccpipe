@@ -136,6 +136,29 @@ touched (`priority.py`). The systemd call is an argv list, no shell. It
 needs no privilege: the scopes belong to the user manager. Nothing here
 can kill a session; the memory limit is a soft one (`memory.high`).
 
+## Archiving projects
+
+`/api/archive/*` can remove a whole project folder from the local disk,
+so, beyond the usual auth and CSRF dependencies:
+
+- **Which folder** comes from the request and is held to the file API's
+  jail; the home directory, ccpipe's and Claude's own state, and the
+  archive directory itself are refused outright (`archive.forbidden`).
+- **Where to** never comes from the request: only `CCPIPE_ARCHIVE_DIR`.
+- **Nothing is removed until the copy is proven** (unpacked and compared
+  with the tree, hashed, the tree re-scanned). A failure at any point
+  leaves the folder as it was.
+- **The manifest is not trusted for where the archive is.** It sits in
+  the project folder, which any process of the user can write, so a
+  restore looks in the place derived from `CCPIPE_ARCHIVE_DIR` and the
+  folder's path, and checks the recorded hash. tar unpacks without
+  absolute names, into a temporary folder inside the project.
+- **The archive is not encrypted.** Whoever can read the archive
+  directory can read the projects in it, including any secrets they
+  hold. On an NFSv3 share that is every host the export admits.
+- Commands are argv lists (`tar`, `zstd`, `sha256sum`, `git`, `docker`),
+  never a shell.
+
 ## Update restarts
 
 `POST /api/sessions/{name}/update` takes no parameters: it restarts a

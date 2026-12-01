@@ -279,6 +279,17 @@ async def resume(name: str, *, capped: bool = True) -> None:
         _enforce_fs_jail(resolved)
     except HTTPException:
         raise LifecycleError(403, f"directory is outside the allowed root: {cwd}")
+    # An archived project comes back first (archive.py). That takes
+    # minutes, so it isn't waited for here: 202 says "started, ask again".
+    from . import archive
+    try:
+        if archive.is_archived(resolved):
+            archive.start_restore(str(resolved))
+            raise LifecycleError(202, f"{name} is being restored from the archive; "
+                                      "it opens by itself when that is done")
+        archive.release_for_use(str(resolved))
+    except archive.ArchiveError as exc:
+        raise LifecycleError(409, str(exc))
     if capped and await tmux.at_session_cap():
         raise LifecycleError(429, f"session limit reached ({tmux.MAX_SESSIONS})")
     await tmux.create_session(name, command=resume_command(str(resolved), claude_id, shell, job),
@@ -379,6 +390,10 @@ async def boot_restore() -> None:
     meta = session_meta.load()
     stick = sticky.load()
     names = {n for n, e in meta.items() if e.get("cwd")} | {n for n, e in stick.items() if e.get("cwd")}
+    # Not the archived ones: starting them would unpack them at every boot.
+    from . import archive
+    names = {n for n in names
+             if not archive.is_archived(meta.get(n, {}).get("cwd") or stick.get(n, {}).get("cwd"))}
 
     def recency(n: str) -> int:
         return session_meta.last_used(meta.get(n, {}))

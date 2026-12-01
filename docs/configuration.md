@@ -23,6 +23,10 @@ All env vars are typically set via a systemd drop-in at
 | `CCPIPE_CLAUDE_PROJECTS`  | `~/.claude/projects`               | Where to tail claude transcripts for TTS. |
 | `CCPIPE_CONFIG_FILE`      | `~/.local/state/ccpipe/config.json`| Persistent app settings: TTS voice + speech rate + scope, FS upload limit, voice-input timings. Edited in-app via Settings. |
 | `CCPIPE_LOG_LEVEL`        | `INFO`                             | Logger level for `ccpipe.*`. |
+| `CCPIPE_ARCHIVE_DIR`      | unset (archiving off)              | Where cold projects are archived to: a directory on **another disk or a mounted share**. See [Archiving projects](#archiving-projects). |
+| `CCPIPE_ARCHIVE_ZSTD_LEVEL` | `10`                             | zstd level for archives (1–19). Higher is smaller and much slower; off the local disk the level hardly matters. |
+| `CCPIPE_ARCHIVE_KEEP_DAYS` | `30`                              | How long a restored project's copy stays in the archive directory as a spare. |
+| `CCPIPE_ARCHIVE_SAME_FS`  | unset                              | `1` allows an archive directory on the same filesystem as the projects. Refused otherwise, so a share that isn't mounted can't fill the local disk. |
 | `XDG_STATE_HOME`          | `~/.local/state`                   | Standard XDG variable; ccpipe puts its state dir under here. |
 
 ## First-time login
@@ -325,6 +329,61 @@ Mark a session sticky from its kebab menu; a pin glyph shows it.
 Renaming a session keeps its record, sticky flag, draft and layout. Note
 that a stopped Claude's in-memory state is not kept — only the
 conversation history Claude itself persists.
+
+### Archiving projects
+
+A project nobody has used for a while can be moved off the local disk
+and brought back when its session is opened. Set `CCPIPE_ARCHIVE_DIR` to
+a directory on another disk or a mounted network share (ccpipe needs GNU
+`tar` and `zstd`); how that directory is mounted is up to the host.
+
+**What happens to a project**
+
+1. It is refused, with the reason, if it couldn't be restored exactly
+   or something uses it: a session or process running in it, a Docker
+   container that mounts it, files owned by another user or unreadable,
+   a filesystem mounted inside it, or git worktrees that link it to
+   another checkout.
+2. Its files are packed (`tar` + `zstd`) straight into the archive
+   directory. Claude's conversations for it (`~/.claude/projects/…`) go
+   into a second archive next to it.
+3. The copy is checked before anything local is touched: it is unpacked
+   again and compared with the folder byte for byte, hashed (SHA-256),
+   and the folder is scanned once more to be sure nothing changed
+   meanwhile.
+4. The local files are removed. Two files stay in the folder:
+   `.ccpipe-archive.json` (when, hash, sizes, file count, git commit and
+   remotes, session names) and `ARCHIVED-BY-CCPIPE.md`, which says how to
+   restore it, with or without ccpipe.
+
+**Bringing it back.** Opening the session restores the project first;
+the session list shows the progress and opens the session when it is
+done. The archive's hash is checked before it is unpacked. The copy in
+the archive directory is kept for `CCPIPE_ARCHIVE_KEEP_DAYS` afterwards.
+Something that isn't ccpipe (ssh, another session's Claude) finds only
+the two stub files, and the note in them.
+
+**By itself.** Settings → Sessions sets after how many unused days a
+project is archived (sticky and other sessions separately; "never" by
+default), whether folders without a session count too, and the hour of
+the nightly pass. Unused means no session use and no file in it read or
+changed for that long. The list under "archive" in the same tab shows
+every project folder, what tonight's pass would take and why a folder
+can't be archived, with a button for each.
+
+**Layout in the archive directory**
+
+```
+<CCPIPE_ARCHIVE_DIR>/<host>/<folder name>.<hash of its path>/
+    project.tar.zst
+    conversations.tar.zst
+    manifest.json
+```
+
+A network share: mount it so that it is only mounted when used (a
+systemd automount, say) if the disks behind it should be able to sleep.
+ccpipe touches the directory only while it archives or restores, never
+to draw the session list, so a share that is down can't hang the page.
 
 ### System status
 

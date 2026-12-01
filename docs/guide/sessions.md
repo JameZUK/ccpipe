@@ -139,6 +139,24 @@ the pane is attached to.
 It needs Linux with systemd and tmux 3.4 or newer (each pane then runs in
 its own systemd scope). Elsewhere the menu doesn't show the item.
 
+## Archiving a project you're not using
+
+With an archive directory set up on the server, a stopped session's
+**⋮** menu has **archive project**. Its files, and Claude's
+conversations for it, move to the archive (another disk or a share),
+are checked there, and only then are removed from this machine. The row
+then reads **archived**, with the space it freed.
+
+Open the session as usual to get it back: the row shows the restore's
+progress and the session opens when it is done. **restore project** in
+the menu brings the files back without opening it.
+
+Settings → Sessions can do the archiving by itself for projects unused
+for a number of days, and lists every project folder with a reason
+where one can't be archived (something is running in it, a container
+uses it, another git checkout depends on it). The details are in
+[Configuration → Archiving projects](../configuration.md#archiving-projects).
+
 ## Keeping Claude Code up to date
 
 Updating Claude Code replaces the program, but a Claude that is already

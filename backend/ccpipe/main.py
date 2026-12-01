@@ -151,7 +151,7 @@ async def lifespan(app: FastAPI):
     await control_client.start()
     # Resource sampling for the picker / session bar, and the idle-stop loop.
     from .routes import fs_transfer
-    from . import attention, claude_update, notify, plan_usage, priority
+    from . import archive, attention, claude_update, notify, plan_usage, priority
     _background = [asyncio.create_task(sysstats.run()), asyncio.create_task(lifecycle.run()),
                    asyncio.create_task(fs_transfer.sweep_loop()), asyncio.create_task(plan_usage.run()),
                    # What needs you in every session, and push notifications.
@@ -159,7 +159,9 @@ async def lifespan(app: FastAPI):
                    # Background sessions' CPU share and memory limit.
                    asyncio.create_task(priority.run()),
                    # Sessions whose Claude is older than the installed one.
-                   asyncio.create_task(claude_update.run())]
+                   asyncio.create_task(claude_update.run()),
+                   # Cold projects to the archive directory, nightly.
+                   asyncio.create_task(archive.run())]
     if os.environ.get("CCPIPE_TTS", "off").lower() in ("kokoro", "on", "1", "true"):
         tts_service.set_enabled(True)
         await tts_service.start()
@@ -489,6 +491,7 @@ async def security_txt() -> PlainTextResponse:
 from .routes.auth import router as _auth_router
 from .routes.debug import router as _debug_router
 from .routes.system import router as _system_router
+from .routes.archive import router as _archive_router
 from .routes.fs import router as _fs_router
 from .routes.fs_transfer import router as _fs_transfer_router
 from .routes.mic import router as _mic_router
@@ -510,6 +513,7 @@ app.include_router(_fs_router)
 app.include_router(_fs_transfer_router)
 app.include_router(_debug_router)
 app.include_router(_system_router)
+app.include_router(_archive_router)
 app.include_router(_static_router)
 mount_static(app)
 

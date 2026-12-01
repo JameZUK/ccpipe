@@ -689,6 +689,10 @@ class _TerminalConnection:
                 log.warning("resume of %r on connect failed: %s", self.session, exc.detail)
                 if exc.status == 429:
                     await self.ws.close(code=1013, reason="session limit reached")
+                elif exc.status == 202:
+                    # Its project is being restored from the archive: back
+                    # to the list, which shows the progress and opens it.
+                    await self._session_gone(exc.detail)
                 else:
                     await self._session_gone(f"couldn't resume {self.session}: {exc.detail}")
                 return False
