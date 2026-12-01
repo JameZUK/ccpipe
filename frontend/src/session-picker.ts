@@ -849,7 +849,8 @@ export function renderSessionPicker(
     };
     const closeMenu = (): void => { menu.hidden = true; };
     // A destructive item asks again: the first tap arms it for 5 s.
-    const confirmItem = (label: string, title: string, run: () => Promise<unknown>): HTMLButtonElement => {
+    const confirmItem = (label: string, title: string, run: () => Promise<unknown>,
+      failed?: (why: string) => string): HTMLButtonElement => {
       const b = menuItem(label, "danger");
       b.title = title;
       let armed: number | null = null;
@@ -872,7 +873,8 @@ export function renderSessionPicker(
         try {
           await run();
         } catch (err) {
-          showError(`${label} ${s.name} failed: ${(err as Error).message}`);
+          const why = (err as Error).message;
+          showError(failed ? failed(why) : `${label} ${s.name} failed: ${why}`);
         }
         void load("full");
       });
@@ -926,7 +928,7 @@ export function renderSessionPicker(
         menu.append(confirmItem("archive project",
           "Move its files (and Claude's conversations for it) to the archive to free disk space. "
           + "They are checked there before anything is removed here, and come back when the session is opened",
-          () => post("archive")));
+          () => post("archive"), (why) => `${s.name} can't be archived as it is. ${why}`));
       }
       menu.append(forgetItem);
     } else {

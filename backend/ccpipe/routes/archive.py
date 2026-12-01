@@ -61,7 +61,7 @@ async def archive_folder(body: PathBody) -> dict[str, Any]:
     try:
         job = await archive.start_archive(_folder(body.path))
     except archive.ArchiveError as exc:
-        raise HTTPException(status_code=409, detail=str(exc))
+        raise HTTPException(status_code=409, detail=exc.full())
     return {"job": job.public()}
 
 
@@ -70,7 +70,7 @@ async def restore_folder(body: PathBody) -> dict[str, Any]:
     try:
         job = archive.start_restore(_folder(body.path))
     except archive.ArchiveError as exc:
-        raise HTTPException(status_code=409, detail=str(exc))
+        raise HTTPException(status_code=409, detail=exc.full())
     return {"job": job.public()}
 
 

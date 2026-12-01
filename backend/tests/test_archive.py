@@ -463,14 +463,30 @@ def test_a_missing_archive_directory_is_said_plainly_before_any_job(estate, monk
     assert archive.destination(str(proj))["state"] == "not-mounted"
 
 
-def test_a_failed_job_keeps_every_reason_with_its_fix(estate):
+def test_every_reason_is_given_at_once_before_any_job(estate):
+    proj, *_ = estate
+    (proj / "locked.txt").write_text("x")
+    os.chmod(proj / "locked.txt", 0o000)
+    os.mkfifo(proj / "pipe")
+    archive._snap.containers.append(("old-app", "exited", [str(proj / "src")]))
+    with pytest.raises(archive.ArchiveError) as e:
+        asyncio.run(archive.start_archive(str(proj)))
+    os.chmod(proj / "locked.txt", 0o644)
+    assert [p.code for p in e.value.problems] == ["container", "unreadable", "special"]
+    full = e.value.full()
+    assert full.startswith("3 things stand in the way. 1) The Docker container old-app (exited) uses src/ from it.")
+    assert "2) 1 file in it can't be read" in full and "3) 1 device file or pipe" in full
+    assert archive.job_of(str(proj)) is None and archive.recent() == []
+
+
+def test_a_failed_job_keeps_every_reason_with_its_fix(estate, monkeypatch):
     proj, *_ = estate
     (proj / "locked.txt").write_text("x")
     os.chmod(proj / "locked.txt", 0o000)
     os.mkfifo(proj / "pipe")
 
     async def go():
-        job = await archive.start_archive(str(proj))
+        job = archive._start(str(proj), "archive", "auto")          # as if they appeared after the look
         while job.active:
             await asyncio.sleep(0.2)
         return job
@@ -478,7 +494,7 @@ def test_a_failed_job_keeps_every_reason_with_its_fix(estate):
     job = asyncio.run(go())
     os.chmod(proj / "locked.txt", 0o644)
     assert [p["code"] for p in job.problems] == ["unreadable", "special"] and all(p["fix"] for p in job.problems)
-    assert "and 1 more problem" in job.error
+    assert job.error.startswith("2 things stand in the way. 1) ")
     assert archive.recent()[0]["ok"] is False and len(archive.recent()[0]["problems"]) == 2
 
 

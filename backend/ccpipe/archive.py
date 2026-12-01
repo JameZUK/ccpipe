@@ -113,6 +113,19 @@ class ArchiveError(Exception):
         super().__init__(str(problems[0])
                          + (f" (and {more} more problem{'s' if more > 1 else ''})" if more > 0 else ""))
 
+    def full(self) -> str:
+        """All the reasons, numbered when there are several."""
+        return _all_of(self.problems)
+
+
+def _all_of(problems: list[Problem] | list[dict[str, str]]) -> str:
+    """Every reason in one message: "3 things stand in the way. 1) … 2) …"."""
+    texts = [str(x) if isinstance(x, Problem) else f"{x.get('text', '')} {x.get('fix', '')}".strip()
+             for x in problems]
+    if len(texts) <= 1:
+        return texts[0] if texts else ""
+    return f"{len(texts)} things stand in the way. " + " ".join(f"{i}) {t}" for i, t in enumerate(texts, 1))
+
 
 def _size(n: float | int | None) -> str:
     if n is None:
@@ -633,29 +646,44 @@ def git_links(path: str) -> Problem | None:
     return None
 
 
-def _busy(path: str, snap: _Snapshot) -> Problem | None:
-    """Something outside ccpipe's sessions is using the folder."""
+def _busy_all(path: str, snap: _Snapshot) -> list[Problem]:
+    """Everything outside ccpipe's sessions that is using the folder: all
+    of it, so the user hears every thing to deal with at once and not one
+    per attempt."""
+    out: list[Problem] = []
     me = os.getpid()
-    for pid, cwd in snap.procs:
-        if pid != me and _under(cwd, path):
-            return Problem("process", f"A process is running in it: {_describe_proc(pid, cwd, path)}.",
-                           "Stop it first, then try again.")
-    for mp in snap.mounts:
-        if mp != path and _under(mp, path):
-            return Problem("mount", f"Something is mounted inside it, at {os.path.relpath(mp, path)}.",
-                           "Unmount it first.")
+    procs = [(pid, cwd) for pid, cwd in snap.procs if pid != me and _under(cwd, path)]
+    if procs:
+        more = len(procs) - 1
+        out.append(Problem(
+            "process", f"A process is running in it: {_describe_proc(procs[0][0], procs[0][1], path)}"
+            + (f", and {_plural(more, 'other')}" if more else "") + ".",
+            f"Stop {'them' if more else 'it'} first, then try again."))
+    inside = [mp for mp in snap.mounts if mp != path and _under(mp, path)]
+    if inside:
+        out.append(Problem("mount", "Something is mounted inside it, at "
+                           f"{_examples([os.path.relpath(m, path) for m in inside])}.", "Unmount it first."))
     for name, state, sources in snap.containers:
-        for src in sources:
-            if _under(src, path) or _under(path, src):
-                what = "it" if src == path else (f"{os.path.relpath(src, path)}/ from it" if _under(src, path)
-                                                 else f"{src}, which contains it")
-                return Problem(
-                    "container", f"The Docker container {name} ({state}) uses {what}.",
-                    f"Remove the container first (docker rm -f {shlex.quote(name)}) if it is no longer "
-                    "needed, or leave this project where it is"
-                    + (": it is in use." if state == "running"
-                       else ": even stopped, the container would start with an empty folder."))
-    return git_links(path)
+        src = next((x for x in sources if _under(x, path) or _under(path, x)), None)
+        if src is None:
+            continue
+        what = "it" if src == path else (f"{os.path.relpath(src, path)}/ from it" if _under(src, path)
+                                         else f"{src}, which contains it")
+        out.append(Problem(
+            "container", f"The Docker container {name} ({state}) uses {what}.",
+            f"Remove the container first (docker rm -f {shlex.quote(name)}) if it is no longer "
+            "needed, or leave this project where it is"
+            + (": it is in use." if state == "running"
+               else ": even stopped, the container would start with an empty folder.")))
+    link = git_links(path)
+    if link:
+        out.append(link)
+    return out
+
+
+def _busy(path: str, snap: _Snapshot) -> Problem | None:
+    found = _busy_all(path, snap)
+    return found[0] if found else None
 
 
 async def in_use(path: str) -> Problem | None:
@@ -1345,7 +1373,7 @@ async def _run_job(job: Job) -> None:
                     raise ArchiveError(busy)
             await asyncio.to_thread(_do_archive if job.kind == "archive" else _do_restore, job)
     except ArchiveError as exc:
-        job.error = str(exc)
+        job.error = exc.full()
         job.problems = [x.public() for x in exc.problems]
         log.warning("%s of %s failed: %s", job.kind, job.path, exc)
     except Exception as exc:
@@ -1388,9 +1416,12 @@ async def start_archive(path: str, by: str = "manual", unused_days: int = 0) -> 
     where = destination(path)
     if not where["ok"]:
         raise ArchiveError(Problem("destination", where["text"], where["fix"]))
-    why = forbidden(path) or await in_use(path)
-    if why:
-        raise ArchiveError(why)
+    # A proper look first (a second or so): every reason at once, here and
+    # now, not a job that fails a moment later with the first of them.
+    await survey([path], force=True)
+    found = (_checks.get(path) or {}).get("problems") or []
+    if found:
+        raise ArchiveError([Problem(x["code"], x["text"], x.get("fix", "")) for x in found])
     job = _start(path, "archive", by)
     job.unused_days = unused_days
     return job
@@ -1541,8 +1572,16 @@ def _check(path: str, live: set[str], cwds: dict[str, str | None], snap: _Snapsh
                            "biggest": [], "problems": []}
     if is_archived(path):
         return out
-    early = forbidden(path) or _session_in(path, live, cwds) or _busy(path, snap)
-    problems: list[Problem] = [early] if early else []
+    never = forbidden(path)
+    if never:
+        early = [never]
+    else:
+        session = _session_in(path, live, cwds)
+        # The processes of a running session are that session: one reason, not two.
+        early = ([session] if session else []) + [x for x in _busy_all(path, snap)
+                                                  if not (session and x.code == "process")]
+    problems: list[Problem] = list(early)
+    seen = {x.code for x in early}
     try:
         sc = scan(path)
     except ArchiveError as exc:
@@ -1550,7 +1589,7 @@ def _check(path: str, live: set[str], cwds: dict[str, str | None], snap: _Snapsh
     else:
         out.update(files=sc.files, bytes=sc.bytes, newest=int(sc.newest) or None,
                    biggest=sorted(sc.by_top.items(), key=lambda kv: -kv[1])[:6])
-        problems += [x for x in sc.problem_list(path) if not (early and x.code == early.code)]
+        problems += [x for x in sc.problem_list(path) if x.code not in seen]
         if sc.files == 0 and not problems:
             problems.append(Problem("empty", "There are no files in it, so there is nothing to archive."))
     out["problems"] = [x.public() for x in problems]
