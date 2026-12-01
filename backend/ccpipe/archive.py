@@ -810,6 +810,9 @@ class Job:
     cancel: bool = False
     # The user has seen what archiving this one costs (the notes) and said yes.
     accept_notes: bool = False
+    # Those notes, as found by the look before the job (a stopped container
+    # that uses the folder is not something the job's own scan sees).
+    notes: list[dict[str, str]] = field(default_factory=list)
     # Auto jobs only: refuse unless no file was read or changed for this long.
     unused_days: int = 0
     procs: list[subprocess.Popen[bytes]] = field(default_factory=list)
@@ -1228,7 +1231,8 @@ def _do_archive(job: Job) -> None:
                         "top": before.top[:200]},
             "git": _git_info(path),
             # What was known and accepted when it was archived (other users' files, say).
-            "notes": [x.public() for x in notes],
+            "notes": [x.public() for x in notes]
+                     + [n for n in job.notes if n.get("code") not in {x.code for x in notes}],
             "sessions": sorted(n for n, e in meta.items() if e.get("cwd") == path),
             "tools": {"tar": tools.get("tar"), "zstd": tools.get("zstd"), "level": _level()},
         }
@@ -1495,6 +1499,7 @@ async def start_archive(path: str, by: str = "manual", unused_days: int = 0,
     job = _start(path, "archive", by)
     job.unused_days = unused_days
     job.accept_notes = accept_notes
+    job.notes = list(check.get("notes") or [])
     return job
 
 

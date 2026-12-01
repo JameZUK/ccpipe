@@ -508,6 +508,8 @@ def test_a_cost_is_not_a_refusal_but_needs_a_yes(estate):
 
     job = asyncio.run(go())
     assert job.error is None and archive.is_archived(proj)
+    # What was accepted is on record with the archive.
+    assert [n["code"] for n in archive.read_manifest(proj)["notes"]] == ["container"]
 
 
 def test_a_failed_job_keeps_every_reason_with_its_fix(estate, monkeypatch):
