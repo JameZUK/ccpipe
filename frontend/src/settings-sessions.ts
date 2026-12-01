@@ -8,6 +8,7 @@
 //   start at boot, and after how long completely idle each kind is stopped.
 
 import { apiJson } from "./api";
+import { openArchiveDialog, problemCards, type ArchiveProblem } from "./archive-dialog";
 import { h } from "./dom";
 import { deviceClass } from "./mobile";
 import { STATS_INTERVALS, fmtBytes, loadStatsPrefs, saveStatsPrefs, type StatsPrefs } from "./sysviz";
@@ -25,7 +26,6 @@ interface SessionsConfig {
   archive_hour?: number;
 }
 
-interface ArchiveProblem { code: string; text: string; fix: string }
 interface ArchiveJob { kind: string; phase: string; pct: number | null; error: string | null;
   finished: number | null; problems?: ArchiveProblem[] }
 interface ArchiveState { state: string | null; at?: number; by?: string; bytes?: number | null;
@@ -44,14 +44,17 @@ interface ArchiveItem {
   /** The check of its files is done (until then only the quick reasons are known). */
   checked: boolean;
   archive: ArchiveState | null;
+  /** What stands in the way. */
   problems: ArchiveProblem[];
+  /** What archiving it would cost: it can be done by hand, once seen. */
+  notes?: ArchiveProblem[];
   auto_days: number;
   due: boolean;
 }
 interface ArchiveDestination { ok: boolean; state: string; dir: string | null; text: string; fix: string }
 interface ArchiveEvent { at: number; name: string; path: string; kind: string; by: string; ok: boolean;
   error: string | null; seconds: number; files?: number; bytes?: number; archive_bytes?: number;
-  freed?: number | null }
+  convo_bytes?: number; freed?: number | null }
 interface ArchiveOverview { available: boolean; configured: boolean; destination: ArchiveDestination;
   keep_days: number; items: ArchiveItem[]; recent: ArchiveEvent[] }
 interface GitInfo { head: string | null; branch: string | null; uncommitted: boolean;
@@ -62,7 +65,7 @@ interface ArchiveDetails {
   destination: ArchiveDestination;
   history: ArchiveEvent[];
   project?: { files: number | null; bytes: number | null; newest: number | null;
-    biggest: Array<[string, number]>; problems: ArchiveProblem[]; git: GitInfo | null;
+    biggest: Array<[string, number]>; problems: ArchiveProblem[]; notes?: ArchiveProblem[]; git: GitInfo | null;
     conversations: { count: number; bytes: number } };
   archived?: { state: string; at: number; by: string; host: string; files: number; folders: number;
     links: number; bytes: number; freed: number | null; left_behind?: number | null; where: string;
@@ -351,17 +354,6 @@ export function buildArchiveSection(): HTMLElement {
     return r;
   };
 
-  const problemList = (problems: ArchiveProblem[]): HTMLElement => {
-    const ul = h("ul", "arch__problems");
-    for (const p of problems) {
-      const li = h("li", "arch__problem");
-      li.append(h("div", "arch__problem-text", p.text));
-      if (p.fix) li.append(h("div", "arch__problem-fix", p.fix));
-      ul.append(li);
-    }
-    return ul;
-  };
-
   const gitText = (g: GitInfo | null): string => {
     if (!g || !g.head) return "not a git repository";
     const remotes = Object.values(g.remotes ?? {});
@@ -378,7 +370,9 @@ export function buildArchiveSection(): HTMLElement {
     const name = withName ? `${e.name}: ` : "";
     if (!e.ok) return `${when(e.at)} \u00b7 ${name}not ${what} (${who}). ${e.error ?? ""}`;
     const sizes = e.kind === "archive"
-      ? `${fmtBytes(e.bytes ?? null)} in ${e.files ?? "?"} files \u2192 ${fmtBytes(e.archive_bytes ?? null)}`
+      ? `${fmtBytes(e.bytes ?? null)} in ${e.files ?? "?"} files`
+        + (e.convo_bytes ? ` + ${fmtBytes(e.convo_bytes)} of conversations` : "")
+        + ` \u2192 ${fmtBytes(e.archive_bytes ?? null)}`
         + (e.freed ? `, ${fmtBytes(e.freed)} freed here` : "")
       : `${fmtBytes(e.bytes ?? null)} in ${e.files ?? "?"} files back`;
     return `${when(e.at)} \u00b7 ${name}${what} (${who}): ${sizes}, in ${took(e.seconds)}`;
@@ -420,7 +414,7 @@ export function buildArchiveSection(): HTMLElement {
         box.append(line("arch__line", "note", `${a.left_behind} entries could not be removed and are still here`));
       }
       if (!d.destination.ok) {
-        box.append(problemList([{ code: "destination",
+        box.append(problemCards([{ code: "destination",
           text: `Its archive can't be reached right now. ${d.destination.text}`, fix: d.destination.fix }]));
       }
     } else if (d.project) {
@@ -435,13 +429,17 @@ export function buildArchiveSection(): HTMLElement {
           : "none for this folder"),
       );
       if (p.problems.length) {
-        box.append(h("div", "arch__why", "It can't be archived as it is:"), problemList(p.problems));
+        box.append(h("div", "arch__why", p.problems.length === 1 ? "One thing has to be dealt with before it can be archived:"
+          : `${p.problems.length} things have to be dealt with before it can be archived:`), problemCards(p.problems));
       } else if (!d.destination.ok) {
         box.append(h("div", "arch__why", "Nothing in the folder stands in the way, but:"),
-          problemList([{ code: "destination", text: d.destination.text, fix: d.destination.fix }]));
+          problemCards([{ code: "destination", text: d.destination.text, fix: d.destination.fix }]));
       } else {
         box.append(line("arch__line", "archiving it", `moves about ${fmtBytes(p.bytes)} to ${d.destination.text}; `
           + "it is checked there before anything is removed here, and comes back when its session is opened"));
+      }
+      if (p.notes?.length && !p.problems.length) {
+        box.append(h("div", "arch__why", "Good to know first (it is archived by hand only):"), problemCards(p.notes));
       }
     }
     if (d.history.length) {
@@ -468,7 +466,10 @@ export function buildArchiveSection(): HTMLElement {
     }
     if (it.problems.length) {
       const more = it.problems.length - 1;
-      return { text: it.problems[0].text + (more > 0 ? ` (+${more} more: see details)` : ""), bad: true };
+      return { text: `Can't be archived yet. ${it.problems[0].text}` + (more > 0 ? ` (+${more} more)` : ""), bad: true };
+    }
+    if (it.notes?.length && ready) {
+      return { text: `can be archived by hand \u00b7 ${it.notes.length === 1 ? "one thing" : `${it.notes.length} things`} to know first`, bad: false };
     }
     if (!it.checked) return { text: "checking its files\u2026", bad: false };
     if (!ready) return { text: "could be archived once the archive directory is ready", bad: false };
@@ -549,9 +550,12 @@ export function buildArchiveSection(): HTMLElement {
       const what = busy ? "cancel" : it.archive?.state ? "restore" : "archive";
       const btn = h("button", "btn btn--ghost", what);
       btn.type = "button";
-      // An archive that can't succeed isn't offered; the row says why.
-      btn.disabled = what === "archive" && (!d.ok || !!it.problems.length || !it.checked);
-      btn.addEventListener("click", () => { void act(what, it); });
+      btn.addEventListener("click", () => {
+        // Archiving goes through the dialog: it looks at the folder, then
+        // offers it or says what has to be dealt with first.
+        if (what === "archive") openArchiveDialog(it.path, it.name, () => { details.delete(it.path); void refresh(); });
+        else void act(what, it);
+      });
       buttons.append(more, btn);
       r.append(main, buttons);
       list.append(r);

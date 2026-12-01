@@ -96,11 +96,12 @@ def test_round_trip_brings_back_exactly_what_went(world):
 
 
 @pytest.mark.parametrize("spoil, word", [
-    (lambda p: os.chmod(p / "README.md", 0o000), "can't be read"),
+    (lambda p: os.chmod(p / "README.md", 0o000), "has no permission on them"),
     (lambda p: (p / ".git" / "worktrees" / "other").mkdir(parents=True), "worktrees"),
     (lambda p: (p / "sub").mkdir() or (p / "sub" / ".git").write_text("gitdir: /somewhere/else/.git/worktrees/sub\n"),
      "worktree of another"),
     (lambda p: os.mkfifo(p / "pipe"), "device file or pipe"),
+    (lambda p: os.chmod(p / "src" / "deep", 0o500), "has no permission on them"),      # can't remove what is in it
 ])
 def test_what_cannot_come_back_faithfully_is_refused(world, spoil, word):
     proj, store, conv = world
@@ -111,6 +112,7 @@ def test_what_cannot_come_back_faithfully_is_refused(world, spoil, word):
     assert (proj / "src" / "main.py").exists() and conv.exists() and not archive.is_archived(proj)
     if (proj / "README.md").exists():
         os.chmod(proj / "README.md", 0o644)
+    os.chmod(proj / "src" / "deep", 0o755)
 
 
 def test_a_submodule_style_git_file_inside_is_fine(world):
@@ -141,9 +143,9 @@ def test_a_file_edited_between_pack_and_compare_is_caught(world, monkeypatch):
     proj, _, _ = world
     real = archive._compare
 
-    def edit_then_compare(job, parent, source, what):
+    def edit_then_compare(job, parent, source, what, *rest):
         (proj / "README.md").write_text("edited\n")
-        return real(job, parent, source, what)
+        return real(job, parent, source, what, *rest)
 
     monkeypatch.setattr(archive, "_compare", edit_then_compare)
     with pytest.raises(archive.ArchiveError) as e:
@@ -326,7 +328,8 @@ def test_in_use_names_the_running_session(world, monkeypatch):
     monkeypatch.setattr(session_meta, "load", lambda: {"demo": {"cwd": str(proj / "src")},
                                                         "old": {"cwd": str(proj), "stopped": 1}})
     monkeypatch.setattr(archive, "_snap", archive._Snapshot([], [], [], time.monotonic() + 3600))
-    assert "Session demo is running in a folder inside it (src/)" in str(asyncio.run(archive.in_use(str(proj))))
+    why = asyncio.run(archive.in_use(str(proj)))
+    assert why.text == "Session demo is running inside it." and why.detail == "In src/." and why.fix
     monkeypatch.setattr(session_meta, "load", lambda: {"old": {"cwd": str(proj), "stopped": 1}})
     assert asyncio.run(archive.in_use(str(proj))) is None
     monkeypatch.setattr(archive, "_snap", None)
@@ -336,7 +339,7 @@ def test_in_use_names_the_running_session(world, monkeypatch):
     try:
         time.sleep(0.2)
         why = asyncio.run(archive.in_use(str(proj)))
-        assert "A process is running in it: `sleep 30`" in why.text and "in src/" in why.text and why.fix
+        assert why.text == "A process is running in it." and "`sleep 30`" in why.detail and "in src/" in why.detail
     finally:
         child.kill()
         child.wait()
@@ -438,8 +441,9 @@ def test_details_explain_a_folder_before_and_after(estate):
     d = asyncio.run(archive.details(str(proj)))
     assert d["sessions"][0]["name"] == "demo" and d["project"]["files"] > 0
     assert d["project"]["conversations"]["count"] == 1
-    assert [p["code"] for p in d["project"]["problems"]] == ["unreadable"]
-    assert "chmod" in d["project"]["problems"][0]["fix"]
+    assert [p["code"] for p in d["project"]["problems"]] == ["locked"]
+    assert d["project"]["problems"][0]["command"].startswith("chmod -R u+rwX ")
+    assert d["project"]["problems"][0]["detail"] == "locked.txt"
     os.chmod(proj / "locked.txt", 0o644)
     _archive(proj)
     d = asyncio.run(archive.details(str(proj)))
@@ -468,15 +472,42 @@ def test_every_reason_is_given_at_once_before_any_job(estate):
     (proj / "locked.txt").write_text("x")
     os.chmod(proj / "locked.txt", 0o000)
     os.mkfifo(proj / "pipe")
-    archive._snap.containers.append(("old-app", "exited", [str(proj / "src")]))
+    archive._snap.containers.append(("busy-app", "running", [str(proj / "src")]))
     with pytest.raises(archive.ArchiveError) as e:
         asyncio.run(archive.start_archive(str(proj)))
     os.chmod(proj / "locked.txt", 0o644)
-    assert [p.code for p in e.value.problems] == ["container", "unreadable", "special"]
-    full = e.value.full()
-    assert full.startswith("3 things stand in the way. 1) The Docker container old-app (exited) uses src/ from it.")
-    assert "2) 1 file in it can't be read" in full and "3) 1 device file or pipe" in full
+    assert [p.code for p in e.value.problems] == ["container", "locked", "special"]
+    c = e.value.problems[0]
+    assert c.text == "The Docker container busy-app is running on it." and c.command == "docker rm -f busy-app"
+    assert e.value.full().startswith("3 things need dealing with first: 1) The Docker container busy-app")
     assert archive.job_of(str(proj)) is None and archive.recent() == []
+
+
+def test_a_cost_is_not_a_refusal_but_needs_a_yes(estate):
+    """A stopped container that uses the folder doesn't block: it is a
+    thing to know. By hand it needs the user's yes; the nightly pass
+    leaves such a project alone."""
+    proj, root, cfg, _, _ = estate
+    archive._snap.containers.append(("old-app", "exited", [str(proj / "src")]))
+    pre = asyncio.run(archive.preflight(str(proj)))
+    assert pre["can"] and pre["blockers"] == [] and pre["files"] > 0 and pre["conversations"]["count"] == 1
+    assert [n["code"] for n in pre["notes"]] == ["container"]
+    assert pre["notes"][0]["text"] == "The stopped Docker container old-app uses its src/ folder."
+    with pytest.raises(archive.NeedsOk) as e:
+        asyncio.run(archive.start_archive(str(proj)))
+    assert [n.code for n in e.value.notes] == ["container"] and archive.job_of(str(proj)) is None
+    cfg.sessions.archive_other_days = 30
+    _age(proj, 100)
+    assert not _look()["demo app"]["due"] and _look()["demo app"]["notes"]      # not for the nightly pass
+
+    async def go():
+        job = await archive.start_archive(str(proj), accept_notes=True)
+        while job.active:
+            await asyncio.sleep(0.2)
+        return job
+
+    job = asyncio.run(go())
+    assert job.error is None and archive.is_archived(proj)
 
 
 def test_a_failed_job_keeps_every_reason_with_its_fix(estate, monkeypatch):
@@ -493,8 +524,8 @@ def test_a_failed_job_keeps_every_reason_with_its_fix(estate, monkeypatch):
 
     job = asyncio.run(go())
     os.chmod(proj / "locked.txt", 0o644)
-    assert [p["code"] for p in job.problems] == ["unreadable", "special"] and all(p["fix"] for p in job.problems)
-    assert job.error.startswith("2 things stand in the way. 1) ")
+    assert [p["code"] for p in job.problems] == ["locked", "special"] and all(p["fix"] for p in job.problems)
+    assert job.error.startswith("2 things need dealing with first: 1) ")
     assert archive.recent()[0]["ok"] is False and len(archive.recent()[0]["problems"]) == 2
 
 

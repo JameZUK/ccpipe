@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, HTTPException
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
 from .. import archive, sysstats
@@ -56,21 +57,43 @@ async def archive_details(path: str) -> dict[str, Any]:
     return await archive.details(_folder(path))
 
 
+class ArchiveBody(PathBody):
+    # The user has seen what archiving this folder costs (the notes) and agreed.
+    accept: bool = False
+
+
+def _refusal(exc: archive.ArchiveError) -> JSONResponse:
+    """409 with the reasons in parts, for a screen that lays them out;
+    ``detail`` is the short of it for anything that only shows a line."""
+    needs_ok = isinstance(exc, archive.NeedsOk)
+    return JSONResponse(status_code=409, content={
+        "detail": exc.full(), "needs_ok": needs_ok,
+        "blockers": [] if needs_ok else [x.public() for x in exc.problems],
+        "notes": [x.public() for x in exc.problems] if needs_ok else []})
+
+
+@router.post("/api/archive/check", dependencies=[AuthDep, CsrfDep])
+async def check_folder(body: PathBody) -> dict[str, Any]:
+    """What archiving this folder would do, what stands in the way and
+    what it would cost: nothing is changed. The dialog asks this first."""
+    return await archive.preflight(_folder(body.path))
+
+
 @router.post("/api/archive/archive", dependencies=[AuthDep, CsrfDep])
-async def archive_folder(body: PathBody) -> dict[str, Any]:
+async def archive_folder(body: ArchiveBody) -> Any:
     try:
-        job = await archive.start_archive(_folder(body.path))
+        job = await archive.start_archive(_folder(body.path), accept_notes=body.accept)
     except archive.ArchiveError as exc:
-        raise HTTPException(status_code=409, detail=exc.full())
+        return _refusal(exc)
     return {"job": job.public()}
 
 
 @router.post("/api/archive/restore", dependencies=[AuthDep, CsrfDep])
-async def restore_folder(body: PathBody) -> dict[str, Any]:
+async def restore_folder(body: PathBody) -> Any:
     try:
         job = archive.start_restore(_folder(body.path))
     except archive.ArchiveError as exc:
-        raise HTTPException(status_code=409, detail=exc.full())
+        return _refusal(exc)
     return {"job": job.public()}
 
 

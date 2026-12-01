@@ -142,7 +142,10 @@ its own systemd scope). Elsewhere the menu doesn't show the item.
 ## Archiving a project you're not using
 
 With an archive directory set up on the server, a stopped session's
-**⋮** menu has **archive project**. Its files, and Claude's
+**⋮** menu has **archive project**. It opens a dialog that looks at the
+folder and then either offers to archive it, saying what will move and
+where to, or lists what has to be dealt with first, each with the
+command to run. Its files, and Claude's
 conversations for it, move to the archive (another disk or a share),
 are checked there, and only then are removed from this machine. The row
 then reads **archived**, with the space it freed.

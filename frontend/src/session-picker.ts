@@ -38,6 +38,7 @@ import {
 import { fireResponseReady } from "./notifications";
 import { pushCovers, tidyNotifications } from "./push";
 import { bar, fmtBytes, loadStatsPrefs, onStatsPrefs } from "./sysviz";
+import { openArchiveDialog } from "./archive-dialog";
 // `./settings` is dynamically imported in the gear click handler so it
 // stays out of the session-picker chunk.
 
@@ -914,21 +915,19 @@ export function renderSessionPicker(
           "Stop it; nothing is lost either way", "cancel");
       } else if (arch?.state) {
         plain("restore project", "Bring its files back from the archive without opening the session", "restore");
-      } else if (stopped.archive_blocked) {
-        // Say why at once, before any confirming: there is nowhere to archive to.
+      } else if (stopped.can_archive) {
+        // One tap: the dialog looks at the folder, then offers to archive
+        // it or says, item by item, what has to be dealt with first.
         const b = menuItem("archive project");
-        b.title = stopped.archive_blocked;
+        b.title = "Move its files (and Claude's conversations for it) to the archive to free disk space; "
+          + "they come back when the session is opened";
         b.addEventListener("click", (e) => {
           e.stopPropagation();
           closeMenu();
-          showError(`Can't archive ${s.name} yet. ${stopped.archive_blocked}`);
+          showError("");
+          openArchiveDialog(stopped.cwd, s.name, () => { void load("full"); });
         });
         menu.append(b);
-      } else if (stopped.can_archive) {
-        menu.append(confirmItem("archive project",
-          "Move its files (and Claude's conversations for it) to the archive to free disk space. "
-          + "They are checked there before anything is removed here, and come back when the session is opened",
-          () => post("archive"), (why) => `${s.name} can't be archived as it is. ${why}`));
       }
       menu.append(forgetItem);
     } else {
@@ -1488,7 +1487,7 @@ export function renderSessionPicker(
       if (toldArchiveErrors.has(key)) continue;
       toldArchiveErrors.add(key);
       if (Date.now() / 1000 - job.finished < 90 && !openWhenRestored.has(st.name)) {
-        showError(`${st.name} was not ${job.kind === "archive" ? "archived" : "restored"}. ${job.error}`);
+        showError(`${st.name} was not ${job.kind === "archive" ? "archived" : "restored"}: ${job.error}`);
       }
     }
     for (const name of [...openWhenRestored]) {

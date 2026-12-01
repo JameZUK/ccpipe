@@ -340,11 +340,10 @@ a directory on another disk or a mounted network share (ccpipe needs GNU
 
 **What happens to a project**
 
-1. It is refused, with the reason, if it couldn't be restored exactly
-   or something uses it: a session or process running in it, a Docker
-   container that mounts it, files owned by another user or unreadable,
-   a filesystem mounted inside it, or git worktrees that link it to
-   another checkout.
+1. It is looked at first. Something using it (a session, a process, a
+   running container), a filesystem mounted inside it, git worktrees
+   that tie it to another checkout, or parts ccpipe's user can't read or
+   remove stop it; see "When it can't" below.
 2. Its files are packed (`tar` + `zstd`) straight into the archive
    directory. Claude's conversations for it (`~/.claude/projects/…`) go
    into a second archive next to it.
@@ -364,18 +363,31 @@ the archive directory is kept for `CCPIPE_ARCHIVE_KEEP_DAYS` afterwards.
 Something that isn't ccpipe (ssh, another session's Claude) finds only
 the two stub files, and the note in them.
 
-**When it can't.** ccpipe says what is wrong, with the evidence, and
-what to do: which user owns the files it can't restore and the `chown`
-that would fix it, which process or container is using the folder,
-which git checkouts depend on it. If the archive directory itself isn't
-there (the share isn't mounted) nothing is offered at all, and Settings
-→ Sessions → archive says so at the top, with `CCPIPE_ARCHIVE_SETUP_HINT`
-if you set one. **details** on any folder in that list shows everything
-ccpipe knows about it: size, files, when a file in it was last read or
-changed, its git state, and once archived, where the archive is, its
-size and SHA-256 and what a restore needs. **recently** lists what was
-done and what failed, including by the nightly pass
-(`archive_log.json` in ccpipe's state directory).
+**When it can't, and when it costs something.** Every "archive" button
+opens a dialog that looks at the folder first. Two kinds of findings:
+
+- *In the way* (it can't be archived until this is dealt with): a
+  session, process or running container using it; a filesystem mounted
+  inside; git worktrees tying it to another checkout; and parts of it
+  ccpipe's user can't read or remove (another user's own folders, as a
+  rule). Each is one short line, the evidence under it, and the exact
+  command with a copy button where there is one
+  (`sudo chown -R you: …/data`).
+- *Good to know* (it can be archived, by hand, once you've seen it):
+  files of another user that can be read and removed come back owned by
+  ccpipe's user; a stopped Docker container that uses the folder would
+  find it empty if started meanwhile. The button then reads "Archive
+  anyway". The nightly pass leaves such projects for you.
+
+If the archive directory itself isn't there (the share isn't mounted),
+that is the one thing the dialog says, with `CCPIPE_ARCHIVE_SETUP_HINT`
+if you set one; Settings → Sessions → archive says it at the top too.
+**details** on any folder in that list shows everything ccpipe knows
+about it: size, files, when a file in it was last read or changed, its
+git state, and once archived, where the archive is, its size and
+SHA-256 and what a restore needs. **recently** lists what was done and
+what failed, including by the nightly pass (`archive_log.json` in
+ccpipe's state directory).
 
 **By itself.** Settings → Sessions sets after how many unused days a
 project is archived (sticky and other sessions separately; "never" by

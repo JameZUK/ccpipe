@@ -27,17 +27,25 @@ function mergeHeaders(init: RequestInit, jsonBody: boolean): HeadersInit {
   return headers;
 }
 
+/** An API refusal: the status, and the whole JSON body when there was one
+ *  (some refusals carry more than a line: /api/archive's reasons). */
+export class ApiError extends Error {
+  constructor(message: string, readonly status: number, readonly body?: unknown) {
+    super(message);
+  }
+}
+
 async function extractError(res: Response): Promise<Error> {
   // Try JSON first (FastAPI errors are { detail: string }); fall back
   // to the status line so we never throw with an opaque "Error: undefined".
   try {
     const data = await res.json();
     const detail = (data as { detail?: string }).detail;
-    if (typeof detail === "string" && detail) return new Error(detail);
+    if (typeof detail === "string" && detail) return new ApiError(detail, res.status, data);
   } catch {
     /* response wasn't JSON */
   }
-  return new Error(`status ${res.status}`);
+  return new ApiError(`status ${res.status}`, res.status);
 }
 
 export async function apiJson<T>(input: RequestInfo, init: RequestInit = {}): Promise<T> {

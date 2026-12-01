@@ -974,9 +974,34 @@ a:hover { color: var(--fg); }
 .arch__k { flex: 0 0 6.5rem; color: var(--fg-muted, var(--fg-dim)); }
 .arch__v, .arch__history { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 .arch__why { font-size: var(--t-xs); margin-top: var(--s-1); }
-.arch__problems { margin: 0; padding-left: 1.1rem; display: flex; flex-direction: column; gap: var(--s-2); }
-.arch__problem-text { font-size: var(--t-xs); overflow-wrap: anywhere; }
-.arch__problem-fix { font-size: var(--t-xs); color: var(--fg-dim); overflow-wrap: anywhere; }
+/* One thing in the way (or to know): sentence, evidence, fix, command.
+   Used in the archive dialog and the details panel. */
+.arch-items { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: var(--s-3); }
+.arch-item { border-left: 2px solid var(--critical); padding-left: var(--s-3); display: flex; flex-direction: column; gap: 0.2rem; }
+.arch-item--note { border-left-color: var(--border-strong); }
+.arch-item__text { font-size: var(--t-sm); overflow-wrap: anywhere; }
+.arch-item__detail { font-size: var(--t-xs); color: var(--fg-dim); overflow-wrap: anywhere; }
+.arch-item__fix { font-size: var(--t-xs); overflow-wrap: anywhere; }
+.arch-item__cmd { display: flex; align-items: center; gap: var(--s-2); margin-top: 0.15rem; }
+.arch-item__code {
+  flex: 1;
+  min-width: 0;
+  font-size: var(--t-xs);
+  background: var(--bg);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm, 4px);
+  padding: 0.35rem 0.5rem;
+  overflow-x: auto;
+  white-space: nowrap;
+  user-select: all;
+}
+.arch-item__copy { flex-shrink: 0; min-width: 4.5rem; }
+.arch-dialog { max-width: 620px; padding: var(--s-5); gap: var(--s-4); }
+.arch-dialog__title { margin: 0; font-size: var(--t-md, 1.05rem); font-weight: 600; overflow-wrap: anywhere; }
+.arch-dialog__body { display: flex; flex-direction: column; gap: var(--s-3); }
+.arch-dialog__lead { margin: 0; font-size: var(--t-sm); }
+.arch-dialog__dim { margin: 0; font-size: var(--t-xs); color: var(--fg-dim); }
+.arch-dialog__foot { display: flex; justify-content: flex-end; gap: var(--s-2); }
 .arch__recent { margin-top: var(--s-4); display: flex; flex-direction: column; gap: 0.3rem; }
 .arch__recent-title { font-size: var(--t-xs); letter-spacing: 0.12em; text-transform: uppercase; color: var(--fg-dim); margin: 0; }
 @media (max-width: 640px) {
