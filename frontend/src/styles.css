@@ -934,13 +934,56 @@ a:hover { color: var(--fg); }
 /* A background session: deliberately quiet, it isn't asking for anything. */
 .sess__badge--bg { border-style: dashed; }
 .sess__badge--archived { border-style: dotted; }
-/* Settings → Sessions → archive: one row per project folder. */
-.arch { display: flex; flex-direction: column; gap: var(--s-2); max-height: 22rem; overflow-y: auto; }
-.arch__row { display: flex; align-items: center; gap: var(--s-3); }
+/* Settings → Sessions → archive: where archives go, then one row per
+   project folder with its details underneath. */
+.arch__dest {
+  border: 1px solid var(--border-strong);
+  border-radius: var(--r-2, 6px);
+  padding: var(--s-3);
+  font-size: var(--t-sm);
+  margin-bottom: var(--s-3);
+}
+.arch__dest--bad { border-color: var(--critical); }
+.arch__dest-fix { margin-top: var(--s-2); color: var(--fg-dim); font-size: var(--t-xs); overflow-wrap: anywhere; }
+.arch { display: flex; flex-direction: column; gap: var(--s-3); max-height: 34rem; overflow-y: auto; }
+.arch__row { display: flex; align-items: flex-start; gap: var(--s-3); }
 .arch__main { flex: 1; min-width: 0; }
-.arch__name { font-size: var(--t-sm); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.arch__name { font-size: var(--t-sm); display: flex; flex-wrap: wrap; align-items: center; gap: var(--s-2); }
+.arch__chip {
+  font-size: var(--t-xs);
+  color: var(--fg-dim);
+  border: 1px solid var(--border-strong);
+  border-radius: 999px;
+  padding: 0 0.4rem;
+}
+.arch__chip--on { color: var(--accent); border-color: var(--accent-soft); }
 .arch__meta { font-size: var(--t-xs); color: var(--fg-dim); overflow-wrap: anywhere; }
-.arch__row .btn { flex-shrink: 0; min-width: 5.5rem; }
+.arch__status { font-size: var(--t-xs); color: var(--fg-dim); overflow-wrap: anywhere; }
+.arch__status--bad { color: var(--critical); }
+.arch__buttons { display: flex; gap: var(--s-2); flex-shrink: 0; }
+.arch__buttons .btn { min-width: 4.5rem; }
+.arch__details {
+  border-left: 2px solid var(--border-strong);
+  margin: 0 0 var(--s-2) var(--s-2);
+  padding: var(--s-1) 0 var(--s-1) var(--s-3);
+  display: flex;
+  flex-direction: column;
+  gap: 0.3rem;
+}
+.arch__line { display: flex; gap: var(--s-3); font-size: var(--t-xs); }
+.arch__k { flex: 0 0 6.5rem; color: var(--fg-muted, var(--fg-dim)); }
+.arch__v, .arch__history { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.arch__why { font-size: var(--t-xs); margin-top: var(--s-1); }
+.arch__problems { margin: 0; padding-left: 1.1rem; display: flex; flex-direction: column; gap: var(--s-2); }
+.arch__problem-text { font-size: var(--t-xs); overflow-wrap: anywhere; }
+.arch__problem-fix { font-size: var(--t-xs); color: var(--fg-dim); overflow-wrap: anywhere; }
+.arch__recent { margin-top: var(--s-4); display: flex; flex-direction: column; gap: 0.3rem; }
+.arch__recent-title { font-size: var(--t-xs); letter-spacing: 0.12em; text-transform: uppercase; color: var(--fg-dim); margin: 0; }
+@media (max-width: 640px) {
+  .arch__row { flex-direction: column; }
+  .arch__line { flex-direction: column; gap: 0; }
+  .arch__k { flex-basis: auto; }
+}
 .sess__badge--update { color: var(--accent); border-color: var(--accent-soft); }
 .sess__menu__item--off { opacity: 0.55; }
 .sess__task {

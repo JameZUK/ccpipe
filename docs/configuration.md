@@ -26,6 +26,7 @@ All env vars are typically set via a systemd drop-in at
 | `CCPIPE_ARCHIVE_DIR`      | unset (archiving off)              | Where cold projects are archived to: a directory on **another disk or a mounted share**. See [Archiving projects](#archiving-projects). |
 | `CCPIPE_ARCHIVE_ZSTD_LEVEL` | `10`                             | zstd level for archives (1–19). Higher is smaller and much slower; off the local disk the level hardly matters. |
 | `CCPIPE_ARCHIVE_KEEP_DAYS` | `30`                              | How long a restored project's copy stays in the archive directory as a spare. |
+| `CCPIPE_ARCHIVE_SETUP_HINT` | unset                            | A sentence shown with every "the archive directory isn't ready" message: how *this* host's share gets mounted ("On this host: sudo systemctl start mnt-archive.automount"). |
 | `CCPIPE_ARCHIVE_SAME_FS`  | unset                              | `1` allows an archive directory on the same filesystem as the projects. Refused otherwise, so a share that isn't mounted can't fill the local disk. |
 | `XDG_STATE_HOME`          | `~/.local/state`                   | Standard XDG variable; ccpipe puts its state dir under here. |
 
@@ -362,6 +363,19 @@ done. The archive's hash is checked before it is unpacked. The copy in
 the archive directory is kept for `CCPIPE_ARCHIVE_KEEP_DAYS` afterwards.
 Something that isn't ccpipe (ssh, another session's Claude) finds only
 the two stub files, and the note in them.
+
+**When it can't.** ccpipe says what is wrong, with the evidence, and
+what to do: which user owns the files it can't restore and the `chown`
+that would fix it, which process or container is using the folder,
+which git checkouts depend on it. If the archive directory itself isn't
+there (the share isn't mounted) nothing is offered at all, and Settings
+→ Sessions → archive says so at the top, with `CCPIPE_ARCHIVE_SETUP_HINT`
+if you set one. **details** on any folder in that list shows everything
+ccpipe knows about it: size, files, when a file in it was last read or
+changed, its git state, and once archived, where the archive is, its
+size and SHA-256 and what a restore needs. **recently** lists what was
+done and what failed, including by the nightly pass
+(`archive_log.json` in ccpipe's state directory).
 
 **By itself.** Settings → Sessions sets after how many unused days a
 project is archived (sticky and other sessions separately; "never" by

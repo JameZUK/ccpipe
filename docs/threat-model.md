@@ -156,6 +156,11 @@ so, beyond the usual auth and CSRF dependencies:
 - **The archive is not encrypted.** Whoever can read the archive
   directory can read the projects in it, including any secrets they
   hold. On an NFSv3 share that is every host the export admits.
+- **What the messages reveal.** A refusal names what it found: a
+  process's command line, a container's name, file paths and owners in
+  the folder. All of that is already readable through the file API by
+  the same signed-in user; git remote URLs are shown without any
+  credentials embedded in them.
 - Commands are argv lists (`tar`, `zstd`, `sha256sum`, `git`, `docker`),
   never a shell.
 

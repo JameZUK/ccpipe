@@ -99,10 +99,12 @@ type StoppedInfo = {
   archive?: ArchiveInfo | null;
   /** This host can archive projects (an archive directory is set up). */
   can_archive?: boolean;
+  /** …but not right now, and why (the share isn't mounted), with what to do. */
+  archive_blocked?: string | null;
 };
 
 type ArchiveJob = { kind: "archive" | "restore"; phase: string; pct: number | null; error: string | null;
-  finished: number | null };
+  finished: number | null; problems?: Array<{ text: string; fix: string }> };
 type ArchiveInfo = {
   /** "archived", or in between: "removing" | "restoring" | "finishing"; null = not archived (a job only). */
   state: string | null;
@@ -118,7 +120,12 @@ function archiveText(a: ArchiveInfo | null | undefined): string | null {
     const pct = job.pct === null ? "" : ` ${job.pct}%`;
     return job.kind === "archive" ? `archiving\u2026${pct} (${job.phase})` : `restoring from the archive\u2026${pct}`;
   }
-  if (job?.error) return `${job.kind === "archive" ? "not archived" : "restore failed"}: ${job.error}`;
+  if (job?.error) {
+    // The row has one line: the first reason. The whole of it, with what
+    // to do, is in the banner (once) and in the row's tooltip.
+    const first = job.problems?.[0]?.text ?? job.error;
+    return `${job.kind === "archive" ? "not archived" : "not restored"}: ${first}`;
+  }
   if (a.state) {
     const size = a.freed ? `${fmtBytes(a.freed)} freed` : a.bytes ? fmtBytes(a.bytes) : "";
     return [`archived${a.at ? ` ${dateTime(a.at)}` : ""}`, size, "restored when opened"]
@@ -905,6 +912,16 @@ export function renderSessionPicker(
           "Stop it; nothing is lost either way", "cancel");
       } else if (arch?.state) {
         plain("restore project", "Bring its files back from the archive without opening the session", "restore");
+      } else if (stopped.archive_blocked) {
+        // Say why at once, before any confirming: there is nowhere to archive to.
+        const b = menuItem("archive project");
+        b.title = stopped.archive_blocked;
+        b.addEventListener("click", (e) => {
+          e.stopPropagation();
+          closeMenu();
+          showError(`Can't archive ${s.name} yet. ${stopped.archive_blocked}`);
+        });
+        menu.append(b);
       } else if (stopped.can_archive) {
         menu.append(confirmItem("archive project",
           "Move its files (and Claude's conversations for it) to the archive to free disk space. "
@@ -1001,6 +1018,7 @@ export function renderSessionPicker(
   // directory is gone, the session limit) is shown here.
   // Sessions the user opened while their project was archived.
   const openWhenRestored = new Set<string>();
+  const toldArchiveErrors = new Set<string>();
   let archiveTimer: number | null = null;
   const resumeAndOpen = async (name: string): Promise<void> => {
     const el = inner.querySelector<HTMLElement>(`.sess[data-name="${CSS.escape(name)}"]`);
@@ -1165,6 +1183,7 @@ export function renderSessionPicker(
         stopped.shell ? "as a shell" : stopped.conversation ? "its conversation" : "the latest conversation"}`
       : task.text ?? "";
     const taskEl = h("div", "sess__task", taskText);
+    if (stopped?.archive?.job?.error) taskEl.title = stopped.archive.job.error;
     if (taskText) taskEl.title = taskText;
 
     const ask = stopped ? null : s.attention ?? null;
@@ -1459,11 +1478,22 @@ export function renderSessionPicker(
     if (moving && archiveTimer === null) {
       archiveTimer = window.setTimeout(() => { archiveTimer = null; void load("soft"); }, 2000);
     }
+    // A job that just failed: say why in full, once.
+    for (const st of stopped) {
+      const job = st.archive?.job;
+      if (!job?.error || !job.finished || job.error === "cancelled") continue;
+      const key = `${st.name}:${job.finished}`;
+      if (toldArchiveErrors.has(key)) continue;
+      toldArchiveErrors.add(key);
+      if (Date.now() / 1000 - job.finished < 90 && !openWhenRestored.has(st.name)) {
+        showError(`${st.name} was not ${job.kind === "archive" ? "archived" : "restored"}. ${job.error}`);
+      }
+    }
     for (const name of [...openWhenRestored]) {
       const st = stopped.find((x) => x.name === name);
       if (st?.archive?.job && !st.archive.job.finished) continue;
       openWhenRestored.delete(name);
-      if (st?.archive?.job?.error) showError(`couldn't restore ${name}: ${st.archive.job.error}`);
+      if (st?.archive?.job?.error) showError(`${name} could not be restored. ${st.archive.job.error}`);
       else if (st && !st.archive?.state) void resumeAndOpen(name);
     }
     const mem = sessions.reduce((t, s) => t + (s.mem ?? 0), 0);

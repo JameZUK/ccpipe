@@ -96,11 +96,11 @@ def test_round_trip_brings_back_exactly_what_went(world):
 
 
 @pytest.mark.parametrize("spoil, word", [
-    (lambda p: os.chmod(p / "README.md", 0o000), "can't read"),
+    (lambda p: os.chmod(p / "README.md", 0o000), "can't be read"),
     (lambda p: (p / ".git" / "worktrees" / "other").mkdir(parents=True), "worktrees"),
     (lambda p: (p / "sub").mkdir() or (p / "sub" / ".git").write_text("gitdir: /somewhere/else/.git/worktrees/sub\n"),
      "worktree of another"),
-    (lambda p: os.mkfifo(p / "pipe"), "pipes"),
+    (lambda p: os.mkfifo(p / "pipe"), "device file or pipe"),
 ])
 def test_what_cannot_come_back_faithfully_is_refused(world, spoil, word):
     proj, store, conv = world
@@ -325,16 +325,21 @@ def test_in_use_names_the_running_session(world, monkeypatch):
     monkeypatch.setattr(tmux, "list_sessions_checked", sessions)
     monkeypatch.setattr(session_meta, "load", lambda: {"demo": {"cwd": str(proj / "src")},
                                                         "old": {"cwd": str(proj), "stopped": 1}})
-    monkeypatch.setattr(archive, "_containers_using", lambda path: None)
-    assert "session demo is running" in asyncio.run(archive.in_use(str(proj)))
+    monkeypatch.setattr(archive, "_snap", archive._Snapshot([], [], [], time.monotonic() + 3600))
+    assert "Session demo is running in a folder inside it (src/)" in str(asyncio.run(archive.in_use(str(proj))))
     monkeypatch.setattr(session_meta, "load", lambda: {"old": {"cwd": str(proj), "stopped": 1}})
     assert asyncio.run(archive.in_use(str(proj))) is None
-    here = os.getcwd()
-    os.chdir(proj)
+    monkeypatch.setattr(archive, "_snap", None)
+    monkeypatch.setattr(archive.shutil, "which", lambda name: None if name == "docker" else "/usr/bin/" + name)
+    import subprocess
+    child = subprocess.Popen(["sleep", "30"], cwd=proj / "src")
     try:
-        assert "process is running in it" in asyncio.run(archive.in_use(str(proj)))
+        time.sleep(0.2)
+        why = asyncio.run(archive.in_use(str(proj)))
+        assert "A process is running in it: `sleep 30`" in why.text and "in src/" in why.text and why.fix
     finally:
-        os.chdir(here)
+        child.kill()
+        child.wait()
 
 
 # ── which folders, the nightly pass, and sessions (lifecycle) ───────────
@@ -363,39 +368,118 @@ def estate(world, monkeypatch):
     monkeypatch.setattr(tmux, "list_sessions_checked", sessions)
     monkeypatch.setattr(session_meta, "load", lambda: meta)
     monkeypatch.setattr(sticky, "load", lambda: {})
-    monkeypatch.setattr(archive, "_containers_using", lambda path: None)
+    monkeypatch.setattr(archive, "_snap", archive._Snapshot([], [], [], time.monotonic() + 3600))
     monkeypatch.setattr(archive, "_one_at_a_time", None)
+    monkeypatch.setattr(archive, "_checks", {})
+    monkeypatch.setattr(archive, "_survey_task", None)
+    monkeypatch.setenv("XDG_STATE_HOME", str(root.parent / "state"))
     return proj, root, cfg, meta, live
+
+
+def _look(estate_root=None):
+    async def go():
+        items = await archive.overview(look=False)
+        await archive.survey([i["path"] for i in items], force=True)
+        return {i["name"]: i for i in await archive.overview(look=False)}
+    return asyncio.run(go())
+
+
+def _age(folder, days):
+    old = time.time() - days * 86400
+    for d, _dirs, files in os.walk(folder):
+        for f in files:
+            os.utime(os.path.join(d, f), (old, old), follow_symlinks=False)
 
 
 def test_overview_says_what_is_due_and_why_not(estate):
     proj, root, cfg, _, _ = estate
     cfg.sessions.archive_other_days = 30
-    items = {i["name"]: i for i in asyncio.run(archive.overview())}
+    _age(proj, 100)
+    items = _look()
     assert set(items) == {"demo app", "other", "third", "loose"}
-    assert items["demo app"]["due"] and items["demo app"]["sessions"] == ["demo"]
+    demo = items["demo app"]
+    assert demo["due"] and demo["sessions"] == ["demo"] and demo["checked"]
+    assert demo["files"] == archive.scan(str(proj)).files and demo["size"] > 0 and not demo["problems"]
     assert not items["other"]["due"]                                  # used yesterday
-    assert "third is running" in items["third"]["blocked"] and not items["third"]["due"]
+    assert "Session third is running in it." == items["third"]["blocked"] and not items["third"]["due"]
+    assert items["third"]["problems"][0]["fix"]                       # and what to do about it
     assert not items["loose"]["due"] and items["loose"]["auto_days"] == 0     # no session: not unless asked
     cfg.sessions.archive_folders = True
-    assert {i["name"]: i for i in asyncio.run(archive.overview())}["loose"]["due"]
+    assert not _look()["loose"]["due"]                                # asked, but its file is new
+    _age(root / "loose", 100)
+    assert _look()["loose"]["due"]
     cfg.sessions.archive_other_days = 0
-    assert not any(i["due"] for i in asyncio.run(archive.overview()))
+    assert not any(i["due"] for i in _look().values())
+
+
+def test_a_session_unused_for_long_is_not_due_while_its_files_are_fresh(estate):
+    proj, root, cfg, _, _ = estate
+    cfg.sessions.archive_other_days = 30                              # session last used 100 days ago…
+    assert not _look()["demo app"]["due"]                             # …but the fixture's files are new
 
 
 def test_nightly_archives_only_what_nobody_touched(estate):
     proj, root, cfg, _, _ = estate
     cfg.sessions.archive_other_days = 30
     cfg.sessions.archive_folders = True
-    old = time.time() - 100 * 86400
-    for d, _dirs, files in os.walk(proj):
-        for f in files:
-            os.utime(os.path.join(d, f), (old, old), follow_symlinks=False)
+    _age(proj, 100)
     # 'loose' has no session but its file was written a moment ago: left alone.
     assert asyncio.run(archive.nightly()) == 1
     assert archive.is_archived(proj) and archive.read_manifest(proj)["by"] == "auto"
-    assert not archive.is_archived(root / "loose") and (root / "loose" / "f.txt").exists()
-    assert "days ago" in archive.job_of(str(root / "loose")).error
+    assert not archive.is_archived(root / "loose") and archive.job_of(str(root / "loose")) is None
+    log = archive.recent()
+    assert log[0]["ok"] and log[0]["kind"] == "archive" and log[0]["by"] == "auto" and log[0]["files"] > 0
+
+
+def test_details_explain_a_folder_before_and_after(estate):
+    proj, root, cfg, _, _ = estate
+    (proj / "locked.txt").write_text("x")
+    os.chmod(proj / "locked.txt", 0o000)
+    d = asyncio.run(archive.details(str(proj)))
+    assert d["sessions"][0]["name"] == "demo" and d["project"]["files"] > 0
+    assert d["project"]["conversations"]["count"] == 1
+    assert [p["code"] for p in d["project"]["problems"]] == ["unreadable"]
+    assert "chmod" in d["project"]["problems"][0]["fix"]
+    os.chmod(proj / "locked.txt", 0o644)
+    _archive(proj)
+    d = asyncio.run(archive.details(str(proj)))
+    a = d["archived"]
+    assert a["state"] == "archived" and len(a["sha256"]) == 64 and a["conversations"]["count"] == 1
+    assert a["where"] == str(archive.remote_dir(str(proj))) and a["archive_bytes"] > 0 and a["restore_needs"] > 0
+
+
+def test_a_missing_archive_directory_is_said_plainly_before_any_job(estate, monkeypatch, tmp_path):
+    proj, *_ = estate
+    monkeypatch.setenv(archive.DIR_ENV, str(tmp_path / "not" / "mounted"))
+    monkeypatch.setenv(archive.HINT_ENV, "On this host: run the mount script.")
+    where = archive.destination()
+    assert not where["ok"] and where["state"] == "missing"
+    with pytest.raises(archive.ArchiveError) as e:
+        asyncio.run(archive.start_archive(str(proj)))
+    assert "doesn't exist on this server" in str(e.value) and "run the mount script" in str(e.value)
+    assert archive.job_of(str(proj)) is None                          # no job, nothing in the log
+    monkeypatch.delenv(archive.SAME_FS_ENV)
+    monkeypatch.setenv(archive.DIR_ENV, str(tmp_path))                # exists, but on the projects' own disk
+    assert archive.destination(str(proj))["state"] == "not-mounted"
+
+
+def test_a_failed_job_keeps_every_reason_with_its_fix(estate):
+    proj, *_ = estate
+    (proj / "locked.txt").write_text("x")
+    os.chmod(proj / "locked.txt", 0o000)
+    os.mkfifo(proj / "pipe")
+
+    async def go():
+        job = await archive.start_archive(str(proj))
+        while job.active:
+            await asyncio.sleep(0.2)
+        return job
+
+    job = asyncio.run(go())
+    os.chmod(proj / "locked.txt", 0o644)
+    assert [p["code"] for p in job.problems] == ["unreadable", "special"] and all(p["fix"] for p in job.problems)
+    assert "and 1 more problem" in job.error
+    assert archive.recent()[0]["ok"] is False and len(archive.recent()[0]["problems"]) == 2
 
 
 def test_opening_an_archived_session_restores_then_resumes(estate, monkeypatch):

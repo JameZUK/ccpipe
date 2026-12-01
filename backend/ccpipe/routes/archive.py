@@ -4,6 +4,7 @@ jail as the file API; what may be archived at all, and where to, is
 decided on the server (``CCPIPE_ARCHIVE_DIR``), never by the request."""
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 from typing import Any
 
@@ -39,9 +40,20 @@ async def archive_overview() -> dict[str, Any]:
     """Every project folder with its archive state: the list in Settings,
     and the preview of what the nightly pass would take."""
     sysstats.touch()
-    return {"available": archive.available(), "configured": archive.archive_dir() is not None,
-            "keep_days": archive.keep_days(),
-            "items": await archive.overview() if archive.available() else []}
+    configured = archive.archive_dir() is not None
+    return {"available": archive.available(), "configured": configured,
+            # Whether there is somewhere to archive to, in words, and what to do if not.
+            "destination": archive.destination(), "keep_days": archive.keep_days(),
+            "items": await archive.overview() if configured else [],
+            "recent": await asyncio.to_thread(archive.recent, 15) if configured else []}
+
+
+@router.get("/api/archive/details", dependencies=[AuthDep, SameOriginDep])
+async def archive_details(path: str) -> dict[str, Any]:
+    """One folder in full: what is in it and every reason it can't be
+    archived (each with what to do), or, once archived, where its archive
+    is, how big, its hash, and what a restore needs."""
+    return await archive.details(_folder(path))
 
 
 @router.post("/api/archive/archive", dependencies=[AuthDep, CsrfDep])

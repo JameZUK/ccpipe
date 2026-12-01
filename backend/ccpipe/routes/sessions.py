@@ -129,7 +129,10 @@ class StoppedSessionInfo(BaseModel):
     # Its project is in the archive, or on its way there or back
     # (archive.py): {"state", "at", "bytes", "freed", "job": {...}}.
     archive: dict[str, Any] | None = None
+    # Archiving is configured here; archive_blocked: why it can't be used
+    # right now (the share isn't set up), with what to do.
     can_archive: bool = False
+    archive_blocked: str | None = None
 
 
 class SessionsConfigBody(BaseModel):
@@ -404,6 +407,8 @@ async def remembered_sessions() -> list[StoppedSessionInfo]:
     meta = session_meta.load()
     stick = sticky.load()
     out: list[StoppedSessionInfo] = []
+    where = archive.destination() if archive.archive_dir() is not None else None
+    not_ready = f"{where['text']} {where['fix']}".strip() if where and not where["ok"] else None
     for name in set(meta) | set(stick):
         if name in live or name == CONTROL_SESSION_NAME:
             continue
@@ -417,7 +422,7 @@ async def remembered_sessions() -> list[StoppedSessionInfo]:
             stop_reason=m.get("stop_reason", "gone"), cwd=cwd,
             conversation=bool(m.get("claude")), shell=bool(m.get("shell")),
             disk=sysstats.project_size(cwd), archive=archive.info(cwd),
-            can_archive=archive.available()))
+            can_archive=where is not None, archive_blocked=not_ready))
     out.sort(key=lambda i: max(i.opened, i.stopped, i.created), reverse=True)
     return out
 
