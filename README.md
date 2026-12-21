@@ -83,7 +83,7 @@ software one and speech plays in your browser.
 ## Getting started
 
 You need a Linux machine (Windows via WSL2 should work; macOS is
-experimental) with Python 3.11+, Node 20+, tmux, and the `claude` CLI
+experimental) with Python 3.11+, Node 20.19+ or 22.12+, tmux, and the `claude` CLI
 installed and logged in.
 
 ```bash

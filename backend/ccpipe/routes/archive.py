@@ -58,8 +58,10 @@ async def archive_details(path: str) -> dict[str, Any]:
 
 
 class ArchiveBody(PathBody):
-    # The user has seen what archiving this folder costs (the notes) and agreed.
+    # The user has seen what archiving this folder costs (the notes) and
+    # agreed: to these, by their text. (None: a page from before that.)
     accept: bool = False
+    seen: list[str] | None = Field(default=None, max_length=50)
 
 
 def _refusal(exc: archive.ArchiveError) -> JSONResponse:
@@ -82,7 +84,7 @@ async def check_folder(body: PathBody) -> dict[str, Any]:
 @router.post("/api/archive/archive", dependencies=[AuthDep, CsrfDep])
 async def archive_folder(body: ArchiveBody) -> Any:
     try:
-        job = await archive.start_archive(_folder(body.path), accept_notes=body.accept)
+        job = await archive.start_archive(_folder(body.path), accept_notes=body.accept, seen=body.seen)
     except archive.ArchiveError as exc:
         return _refusal(exc)
     return {"job": job.public()}

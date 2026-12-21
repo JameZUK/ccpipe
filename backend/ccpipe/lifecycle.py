@@ -81,23 +81,46 @@ def _working(title: str | None) -> bool:
     return bool(first) and 0x2800 <= ord(first) <= 0x28FF
 
 
-def busy_reason(s: tmux.TmuxSession, roots: list[int], table: proctree.Table,
-                title: str | None, now: float, mono: float,
-                claude: str | None = None) -> str | None:
-    """Why the session is in use right now, or None if nothing says so."""
+OPEN, OUTPUT = "open in a terminal", "recent output"
+
+
+def busy_reasons(s: tmux.TmuxSession, roots: list[int], table: proctree.Table,
+                 title: str | None, now: float, mono: float,
+                 claude: str | None = None) -> list[str]:
+    """Every reason the session is in use right now, the most telling
+    first; empty when nothing says so. All of them: a terminal being open
+    on it must not hide that something is also running in it."""
+    out: list[str] = []
     if s.clients > 0:
-        return "open in a terminal"
+        out.append(OPEN)
     if now - s.activity < TICK_S * 2:
-        return "recent output"
+        out.append(OUTPUT)
     if claude == "waiting":
-        return "waiting for an answer"
+        out.append("waiting for an answer")
     if claude == "busy" or _working(title):
-        return "Claude is working"
+        out.append("Claude is working")
     if claude == "shell":
-        return "background task running"
+        out.append("background task running")
     if claude == "mcp":
-        return "MCP task running"
+        out.append("MCP task running")
+    running, pids = running_in(roots, table)
+    if running:
+        out.append(running)
+    cpu = table.cpu_of(pids)
+    prev = _cpu_prev.get(s.name)
+    _cpu_prev[s.name] = (mono, cpu)
+    if prev and mono > prev[0]:
+        pct = (cpu - prev[1]) / (mono - prev[0]) * 100.0
+        if pct >= CPU_BUSY_PCT:
+            out.append(f"using CPU ({pct:.0f}% of a core)")
+    return out
+
+
+def running_in(roots: list[int], table: proctree.Table) -> tuple[str | None, list[int]]:
+    """(what is running in the session besides an idle Claude, or None;
+    all its processes)."""
     pids: list[int] = []
+    found: str | None = None
     for root in roots:
         rp = table.procs.get(root)
         if rp is None:
@@ -110,19 +133,19 @@ def busy_reason(s: tmux.TmuxSession, roots: list[int], table: proctree.Table,
                 if cp.is_claude:
                     claudes.append(c)
                 else:
-                    return f"running {cp.comm}"
+                    found = found or f"running {cp.comm}"
         for cr in claudes:
             for p in table.subtree(cr)[1:]:
                 if table.procs[p].is_claude_task:
-                    return "running a command"
-    cpu = table.cpu_of(pids)
-    prev = _cpu_prev.get(s.name)
-    _cpu_prev[s.name] = (mono, cpu)
-    if prev and mono > prev[0]:
-        pct = (cpu - prev[1]) / (mono - prev[0]) * 100.0
-        if pct >= CPU_BUSY_PCT:
-            return f"using CPU ({pct:.0f}% of a core)"
-    return None
+                    found = found or "running a command"
+    return found, pids
+
+
+def busy_reason(s: tmux.TmuxSession, roots: list[int], table: proctree.Table,
+                title: str | None, now: float, mono: float,
+                claude: str | None = None) -> str | None:
+    """Why the session is in use right now, or None if nothing says so."""
+    return next(iter(busy_reasons(s, roots, table, title, now, mono, claude)), None)
 
 
 def has_claude(roots: list[int], table: proctree.Table, state: str | None) -> bool:
@@ -133,8 +156,8 @@ def has_claude(roots: list[int], table: proctree.Table, state: str | None) -> bo
 
 
 def status() -> dict[str, dict[str, Any]]:
-    """name → {"busy": reason | None, "idle_since": unix, "stops_at": unix | None},
-    as of the last tick."""
+    """name → {"busy": reason | None, "reasons": [all of them],
+    "idle_since": unix, "stops_at": unix | None}, as of the last tick."""
     return _status
 
 
@@ -160,7 +183,8 @@ async def tick() -> None:
         cwd, title = details.get(s.name, (None, None))
         roots = panes.get(s.name, [])
         state = claude.get(s.name, (None, 0))[0]
-        reason = busy_reason(s, roots, table, title, now, mono, state)
+        reasons = busy_reasons(s, roots, table, title, now, mono, state)
+        reason = reasons[0] if reasons else None
         if reason:
             _busy_at[s.name] = now
         m = meta.get(s.name, {})
@@ -170,7 +194,7 @@ async def tick() -> None:
         claude_in = has_claude(roots, table, state)
         stoppable = bool(limit and resumable and claude_in and not reason)
         stops_at = idle_since + limit * 60 if stoppable else None
-        _status[s.name] = {"busy": reason, "idle_since": int(idle_since),
+        _status[s.name] = {"busy": reason, "reasons": reasons, "idle_since": int(idle_since),
                            "stops_at": int(stops_at) if stops_at else None}
 
         if now - _details_at.get(s.name, 0) >= DETAILS_EVERY_S:
@@ -265,6 +289,26 @@ async def resume(name: str, *, capped: bool = True) -> None:
     if target is None:
         raise LifecycleError(404, "nothing to resume: its directory isn't known")
     cwd, claude_id, shell, job = target
+    # A project in the archive comes back first (archive.py): this folder,
+    # or one it is in (then it doesn't even exist until that is done). It
+    # takes minutes, so it isn't waited for here: 202 says "started, ask
+    # again".
+    from fastapi import HTTPException
+    from . import archive
+    from .routes.fs import _enforce_fs_jail
+    root = archive.holder(cwd)
+    if root is not None:
+        try:
+            _enforce_fs_jail(Path(root))
+        except HTTPException:
+            raise LifecycleError(403, f"directory is outside the allowed root: {root}")
+        try:
+            ready = archive.open_for_use(cwd)
+        except archive.ArchiveError as exc:
+            raise LifecycleError(409, str(exc))
+        if not ready:
+            raise LifecycleError(202, f"{name} is being restored from the archive; "
+                                      "it opens by itself when that is done")
     try:
         resolved = Path(cwd).resolve(strict=True)
     except (OSError, RuntimeError):
@@ -273,23 +317,10 @@ async def resume(name: str, *, capped: bool = True) -> None:
         raise LifecycleError(409, f"not a directory: {cwd}")
     # Same jail as creating a session (the recorded cwd came from the pane,
     # which a shell can have cd'd anywhere).
-    from fastapi import HTTPException
-    from .routes.fs import _enforce_fs_jail
     try:
         _enforce_fs_jail(resolved)
     except HTTPException:
         raise LifecycleError(403, f"directory is outside the allowed root: {cwd}")
-    # An archived project comes back first (archive.py). That takes
-    # minutes, so it isn't waited for here: 202 says "started, ask again".
-    from . import archive
-    try:
-        if archive.is_archived(resolved):
-            archive.start_restore(str(resolved))
-            raise LifecycleError(202, f"{name} is being restored from the archive; "
-                                      "it opens by itself when that is done")
-        archive.release_for_use(str(resolved))
-    except archive.ArchiveError as exc:
-        raise LifecycleError(409, str(exc))
     if capped and await tmux.at_session_cap():
         raise LifecycleError(429, f"session limit reached ({tmux.MAX_SESSIONS})")
     await tmux.create_session(name, command=resume_command(str(resolved), claude_id, shell, job),
@@ -393,7 +424,7 @@ async def boot_restore() -> None:
     # Not the archived ones: starting them would unpack them at every boot.
     from . import archive
     names = {n for n in names
-             if not archive.is_archived(meta.get(n, {}).get("cwd") or stick.get(n, {}).get("cwd"))}
+             if archive.holder(meta.get(n, {}).get("cwd") or stick.get(n, {}).get("cwd")) is None}
 
     def recency(n: str) -> int:
         return session_meta.last_used(meta.get(n, {}))

@@ -109,6 +109,8 @@ type ArchiveJob = { kind: "archive" | "restore"; phase: string; pct: number | nu
 type ArchiveInfo = {
   /** "archived", or in between: "removing" | "restoring" | "finishing"; null = not archived (a job only). */
   state: string | null;
+  /** The archived folder: the session's own, or one that folder is in. */
+  path?: string;
   at?: number; bytes?: number | null; freed?: number | null;
   job?: ArchiveJob | null;
 };
@@ -121,7 +123,7 @@ function archiveText(a: ArchiveInfo | null | undefined): string | null {
     const pct = job.pct === null ? "" : ` ${job.pct}%`;
     return job.kind === "archive" ? `archiving\u2026${pct} (${job.phase})` : `restoring from the archive\u2026${pct}`;
   }
-  if (job?.error) {
+  if (job?.error && job.error !== "cancelled") {
     // The row has one line: the first reason. The whole of it, with what
     // to do, is in the banner (once) and in the row's tooltip.
     const first = job.problems?.[0]?.text ?? job.error;
@@ -898,7 +900,7 @@ export function renderSessionPicker(
       const arch = stopped.archive;
       const busy = !!arch?.job && !arch.job.finished;
       const post = (what: string): Promise<unknown> => apiJson(`/api/archive/${what}`,
-        { method: "POST", body: JSON.stringify({ path: stopped.cwd }) });
+        { method: "POST", body: JSON.stringify({ path: arch?.path ?? stopped.cwd }) });
       const plain = (label: string, title: string, what: string): void => {
         const b = menuItem(label);
         b.title = title;

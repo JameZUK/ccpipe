@@ -6,7 +6,7 @@ mounted share), checked there, and removed locally. What stays in the
 folder is a manifest, ``.ccpipe-archive.json``, and a note for whoever
 wanders in. Opening its session restores it first.
 
-    <archive dir>/<host>/<name>.<id>/project.tar.zst
+    <archive dir>/<host>/<name>.<id>[-<n>]/project.tar.zst
                                      conversations.tar.zst   Claude's transcripts for it
                                      manifest.json           a copy of the local manifest
 
@@ -23,7 +23,15 @@ the tree is scanned (and refused, with the reason, if it can't be restored
 faithfully: see ``scan``); packed; the archive is flushed to the archive
 disk, unpacked again and compared with the tree byte for byte
 (``tar --compare``); hashed; the tree is scanned again and must be exactly
-as before (so nothing changed meanwhile). Only then the local files go.
+as before (so nothing changed meanwhile). "Unpacked again" reads the
+archive disk: this machine's cached copy of what it just wrote is dropped
+first (measured on NFS 2026-12-21: without that, 0 of 48 MB came from the
+server). Then a last look at everything that could be using the folder,
+and only then the local files go.
+
+**An archive that a stub still points at is never overwritten or
+cleaned up** (``_referenced``): folders get renamed and copied, and the
+stub goes with them.
 
 A project is refused while anything uses it (``in_use``): a running
 session or process in it, a container that mounts it, another git
@@ -46,6 +54,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import filecmp
 import hashlib
 import json
 import logging
@@ -60,6 +69,7 @@ import subprocess
 import tempfile
 import threading
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -280,6 +290,32 @@ def _mount_table() -> list[tuple[str, str, str]]:
     return out
 
 
+def _device_of(path: str, table: list[tuple[str, str, str]]) -> str | None:
+    """What the filesystem holding *path* sits on, from the mount table."""
+    best: tuple[str, str, str] | None = None
+    for m in table:
+        if _under(path, m[0]) and (best is None or len(m[0]) >= len(best[0])):
+            best = m                                  # the later of two mounts at one place is on top
+    if best is None:
+        return None
+    # Every dataset of a ZFS pool is its own "device"; the pool is the disk.
+    return best[2].split("/")[0] if best[1] == "zfs" else best[2]
+
+
+def _same_disk(a: str, b: str) -> bool:
+    """Do these two folders share a disk? Not just ``st_dev``: each btrfs
+    subvolume has its own (/ and /home on one partition differ), so an
+    unmounted share under / would pass for another disk."""
+    try:
+        if os.stat(a).st_dev == os.stat(b).st_dev:
+            return True
+    except OSError:
+        return False
+    table = _mount_table()
+    da, db = _device_of(os.path.realpath(a), table), _device_of(os.path.realpath(b), table)
+    return da is not None and da == db
+
+
 def destination(project: str | None = None) -> dict[str, Any]:
     """Is there somewhere to archive to, in words? From the configuration
     and the kernel's mount table only: the directory itself is not touched
@@ -316,11 +352,7 @@ def destination(project: str | None = None) -> dict[str, Any]:
         return no("missing", f"There is nowhere to archive to yet: {base} doesn't exist on this server.",
                   "Mount the archive share there.")
     if os.environ.get(SAME_FS_ENV) != "1":
-        try:
-            same = os.stat(base).st_dev == os.stat(project or str(Path.home())).st_dev
-        except OSError:
-            same = False
-        if same:
+        if _same_disk(str(base), project or str(Path.home())):
             return no("not-mounted", f"The archive share isn't mounted: {base} is an ordinary folder on "
                       "the same disk as the projects.", "Mount the share there.")
     return yes("local", f"{base}, on a local disk")
@@ -328,15 +360,32 @@ def destination(project: str | None = None) -> dict[str, Any]:
 
 # ─── the local manifest ───────────────────────────────────────────────────
 
+_STATES = ("removing", "archived", "restoring", "finishing")
+
+
+def _valid(m: Any) -> bool:
+    """Has every part the rest of this module reads. A folder can contain
+    any file by this name (a cloned repository's, say)."""
+    def part(p: Any) -> bool:
+        return (isinstance(p, dict) and isinstance(p.get("bytes"), int)
+                and isinstance(p.get("sha256"), str) and re.fullmatch(r"[0-9a-f]{64}", p["sha256"]) is not None)
+
+    if not isinstance(m, dict) or m.get("format") != FORMAT or m.get("state") not in _STATES:
+        return False
+    a, c = m.get("archive"), m.get("content")
+    return (isinstance(a, dict) and part(a.get("project")) and isinstance(a["project"].get("file"), str)
+            and (not a.get("conversations") or part(a["conversations"]))
+            and isinstance(c, dict) and isinstance(c.get("files"), int) and isinstance(c.get("bytes"), int)
+            and isinstance(m.get("path", ""), str))
+
+
 def read_manifest(path: str | Path) -> dict[str, Any] | None:
     """The folder's archive manifest, or None when it isn't archived."""
     try:
         data = json.loads((Path(path) / MANIFEST).read_text())
     except (OSError, ValueError):
         return None
-    if not isinstance(data, dict) or data.get("format") != FORMAT or "state" not in data:
-        return None
-    return data
+    return data if _valid(data) else None
 
 
 def is_archived(path: str | Path | None) -> bool:
@@ -366,12 +415,93 @@ def slot(path: str) -> str:
     return f"{name[:80]}.{hashlib.sha256(path.encode()).hexdigest()[:10]}"
 
 
+def _host_name(name: str | None = None) -> str:
+    return re.sub(r"[^A-Za-z0-9._-]+", "_", name or socket.gethostname()).strip(".") or "host"
+
+
 def remote_dir(path: str) -> Path:
+    """Where an archive of this folder goes when that place is free."""
     base = archive_dir()
     if base is None:
         raise ArchiveError("no archive directory is set up")
-    host = re.sub(r"[^A-Za-z0-9._-]+", "_", socket.gethostname()) or "host"
-    return base / host / slot(path)
+    return base / _host_name() / slot(path)
+
+
+_SLOT_RE = re.compile(r"(?!\.)[A-Za-z0-9._-]{1,80}\.[0-9a-f]{10}(-[0-9a-f]{8})?")
+
+
+def _slot_name(m: dict[str, Any]) -> str:
+    """The name of the place its archive is in, as the manifest records it
+    (only the last part of the recorded path, and only if it looks like
+    one), else the one its folder would get."""
+    name = os.path.basename(str(m["archive"].get("dir") or "").rstrip("/"))
+    return name if _SLOT_RE.fullmatch(name) else slot(str(m.get("path") or ""))
+
+
+def place_of(m: dict[str, Any]) -> Path:
+    """Where this manifest's archive is. The archive directory comes from
+    the configuration, never from the manifest, which sits in a folder
+    anything can write to; and what is found there has to match the hash."""
+    base = archive_dir()
+    if base is None:
+        raise ArchiveError("no archive directory is set up")
+    return base / _host_name(m.get("host") if isinstance(m.get("host"), str) else None) / _slot_name(m)
+
+
+# Folders that were archived, so one can't drop out of sight when its last
+# session is forgotten: {"paths": [...]} in ccpipe's state directory.
+def _registry_file() -> Path:
+    return state_dir() / "archived.json"
+
+
+_registry_lock = threading.Lock()
+
+
+def _registry() -> list[str]:
+    from . import statefile
+    data = statefile.read_json(_registry_file())
+    paths = data.get("paths") if isinstance(data, dict) else None
+    return [p for p in paths if isinstance(p, str) and p.startswith("/")] if isinstance(paths, list) else []
+
+
+def _register(add: list[str], remove: list[str] | None = None) -> None:
+    from . import statefile
+    with _registry_lock:
+        have = set(_registry())
+        want = (have | set(add)) - set(remove or [])
+        if want == have:
+            return
+        try:
+            statefile.write(_registry_file(), json.dumps({"paths": sorted(want)}, indent=1).encode() + b"\n")
+        except OSError as exc:
+            log.warning("could not save the list of archived folders: %s", exc)
+
+
+def _referenced() -> set[str]:
+    """The places that a stub in any known folder points at."""
+    out: set[str] = set()
+    for path in all_folders():
+        m = read_manifest(path)
+        if m is not None:
+            out.add(_slot_name(m))
+    return out
+
+
+def _free_place(path: str) -> Path:
+    """A place for a new archive of this folder. Its usual one, unless an
+    archive that is still needed is in it: the folder it was made from may
+    have been renamed or copied since, and this may be a new project under
+    the old name."""
+    first = remote_dir(path)
+    if first.name in _referenced():
+        return first.with_name(f"{first.name}-{secrets.token_hex(4)}")
+    try:
+        state = json.loads((first / "manifest.json").read_text()).get("state")
+    except FileNotFoundError:
+        return first                                  # never finished: nothing was removed for it
+    except (OSError, ValueError, AttributeError):
+        state = None                                  # something is there that can't be read: leave it
+    return first if state == "restored" else first.with_name(f"{first.name}-{secrets.token_hex(4)}")
 
 
 # ─── scanning a tree ──────────────────────────────────────────────────────
@@ -506,6 +636,9 @@ def _gitdir_outside(git_file: str, root: str) -> bool:
     return not (target == root or target.startswith(root + os.sep))
 
 
+_GIT_READS = (".git", ".gitignore", ".gitattributes", ".gitmodules", ".mailmap")
+
+
 def _lock(out: "Scan", d: str, root: str) -> None:
     rel = os.path.relpath(d, root)
     if rel in out.problems.get("locked", ()):
@@ -590,7 +723,11 @@ def scan(root: str, *, skip: tuple[str, ...] = ()) -> Scan:
                 out.bytes += st.st_size
                 top = rel.split(os.sep, 1)[0]
                 out.by_top[top] = out.by_top.get(top, 0) + st.st_size
-                out.newest = max(out.newest, st.st_mtime, st.st_atime)
+                # Read counts as use, except where git itself reads (looking at
+                # a project's details runs git in it, and would reset this).
+                read = 0.0 if e.name in _GIT_READS or rel.startswith(".git" + os.sep) or f"{os.sep}.git{os.sep}" in rel \
+                    else st.st_atime
+                out.newest = max(out.newest, st.st_mtime, read)
                 if e.name == ".git" and _gitdir_outside(e.path, root):
                     out.problem("worktree-of", rel)
                     out.worktree_of = out.worktree_of or _main_checkout(e.path)
@@ -602,6 +739,17 @@ def scan(root: str, *, skip: tuple[str, ...] = ()) -> Scan:
 
 
 # ─── is anything using it ─────────────────────────────────────────────────
+
+def _me() -> dict[str, Any]:
+    return {"pid": os.getpid(), "start": tmux._proc_start_time(os.getpid())}
+
+
+def _owner_alive(m: dict[str, Any]) -> bool:
+    """The ccpipe that is in the middle of this one still runs."""
+    o = m.get("owner")
+    return (isinstance(o, dict) and isinstance(o.get("pid"), int) and o.get("start") is not None
+            and tmux._proc_start_time(o["pid"]) == o["start"])
+
 
 def _under(child: str, parent: str) -> bool:
     return child == parent or child.startswith(parent.rstrip("/") + "/")
@@ -642,7 +790,8 @@ def _describe_proc(pid: int, cwd: str, path: str) -> str:
 class _Snapshot:
     """What is running right now, gathered once for many folders."""
     procs: list[tuple[int, str]]                     # pid, working directory
-    containers: list[tuple[str, str, list[str]]]     # name, state, what it mounts from the host
+    # name, state, what it mounts from the host (path, may it write there)
+    containers: list[tuple[str, str, list[tuple[str, bool]]]]
     mounts: list[str]
     at: float
 
@@ -651,17 +800,24 @@ _snap: _Snapshot | None = None
 SNAPSHOT_TTL_S = 20.0
 
 
-def _snapshot() -> _Snapshot:
+def _snapshot(fresh: bool = False) -> _Snapshot:
+    """``fresh``: look now. For anything the user just acted on ("Check
+    again") and for the decision to remove files; the cached one only
+    spares a list of many folders the same look over and over."""
     global _snap
-    if _snap is not None and time.monotonic() - _snap.at < SNAPSHOT_TTL_S:
-        return _snap
+    if fresh or _snap is None or time.monotonic() - _snap.at >= SNAPSHOT_TTL_S:
+        _snap = _look_around()
+    return _snap
+
+
+def _look_around() -> _Snapshot:
     procs: list[tuple[int, str]] = []
     with contextlib.suppress(OSError):
         for pid in os.listdir("/proc"):
             if pid.isdigit():
                 with contextlib.suppress(OSError):
                     procs.append((int(pid), os.readlink(f"/proc/{pid}/cwd")))
-    containers: list[tuple[str, str, list[str]]] = []
+    containers: list[tuple[str, str, list[tuple[str, bool]]]] = []
     exe = shutil.which("docker")
     if exe:
         try:
@@ -669,15 +825,15 @@ def _snapshot() -> _Snapshot:
             if ids:
                 raw = subprocess.run(
                     [exe, "inspect", "--format",
-                     "{{.Name}}\t{{.State.Status}}\t{{range .Mounts}}{{.Source}}\t{{end}}", *ids[:300]],
+                     "{{.Name}}\t{{.State.Status}}\t{{range .Mounts}}{{.RW}} {{.Source}}\t{{end}}", *ids[:300]],
                     capture_output=True, text=True, timeout=30).stdout
                 for line in raw.splitlines():
                     name, state, *sources = line.split("\t")
-                    containers.append((name.lstrip("/"), state, [x for x in sources if x]))
+                    mounts = [x.partition(" ") for x in sources if x]
+                    containers.append((name.lstrip("/"), state, [(src, rw == "true") for rw, _, src in mounts if src]))
         except (OSError, subprocess.SubprocessError, ValueError):
             pass                                      # Docker can't be asked: not a reason to refuse
-    _snap = _Snapshot(procs, containers, [mp for mp, _t, _src in _mount_table()], time.monotonic())
-    return _snap
+    return _Snapshot(procs, containers, [mp for mp, _t, _src in _mount_table()], time.monotonic())
 
 
 def git_links(path: str) -> Problem | None:
@@ -709,24 +865,31 @@ def _busy_all(path: str, snap: _Snapshot) -> list[Problem]:
             "process", "A process is running in it." if not more else f"{len(procs)} processes are running in it.",
             f"Stop {'them' if more else 'it'} first.",
             _describe_proc(procs[0][0], procs[0][1], path) + (f", and {_plural(more, 'other')}" if more else "")))
-    inside = [mp for mp in snap.mounts if mp != path and _under(mp, path)]
-    if inside:
+    mounted = [mp for mp in snap.mounts if mp != path and _under(mp, path)]
+    if mounted:
         out.append(Problem("mount", "Something is mounted inside it.", "Unmount it first.",
-                           f"At {_examples([os.path.relpath(m, path) for m in inside])}."))
+                           f"At {_examples([os.path.relpath(m, path) for m in mounted])}."))
+    home = os.path.realpath(str(Path.home()))
     for name, state, sources in snap.containers:
-        src = next((x for x in sources if _under(x, path) or _under(path, x)), None)
-        if src is None:
+        inside = next((src for src, _rw in sources if _under(src, path)), None)
+        if inside is not None:
+            what = "the whole folder" if inside == path else f"its {os.path.relpath(inside, path)}/ folder"
+            if state == "running":
+                out.append(Problem("container", f"The Docker container {name} is running on it.",
+                                   "Stop and remove it first:", f"It uses {what}.",
+                                   f"docker rm -f {shlex.quote(name)}"))
+            else:
+                out.append(Problem("container", f"The stopped Docker container {name} uses {what}.",
+                                   "If it is started while the project is archived, it will find that folder empty.",
+                                   level="note"))
             continue
-        what = "the whole folder" if src == path else (f"its {os.path.relpath(src, path)}/ folder"
-                                                       if _under(src, path) else f"{_short(src)}, which contains it")
-        if state == "running":
-            out.append(Problem("container", f"The Docker container {name} is running on it.",
-                               "Stop and remove it first:", f"It uses {what}.",
-                               f"docker rm -f {shlex.quote(name)}"))
-        else:
-            out.append(Problem("container", f"The stopped Docker container {name} uses {what}.",
-                               "If it is started while the project is archived, it will find that folder empty.",
-                               level="note"))
+        # A container that mounts a folder this one is in may or may not
+        # care about it. One that sees the whole disk or home (monitoring,
+        # backups), or can only read, says nothing about this project.
+        above = next((src for src, rw in sources if rw and _under(path, src) and not _under(home, src)), None)
+        if above is not None and state == "running":
+            out.append(Problem("container", f"The running Docker container {name} can use it: it mounts {_short(above)}.",
+                               "If it works on this project, stop it first.", level="note"))
     link = git_links(path)
     if link:
         out.append(link)
@@ -740,7 +903,8 @@ def _busy(path: str, snap: _Snapshot) -> Problem | None:
 
 async def in_use(path: str) -> Problem | None:
     """Why the folder can't be archived right now (something uses it), or
-    None. Everything here is quick; the file-by-file checks are ``scan``."""
+    None: as things are at this moment, nothing remembered. Everything here
+    is quick; the file-by-file checks are ``scan``."""
     sessions, complete = await tmux.list_sessions_checked()
     if not complete:
         return Problem("tmux", "tmux didn't answer, so running sessions can't be ruled out.",
@@ -750,7 +914,7 @@ async def in_use(path: str) -> Problem | None:
     hit = _session_in(path, live, {n: e.get("cwd") for n, e in meta.items()})
     if hit:
         return hit
-    return await asyncio.to_thread(lambda: _busy(path, _snapshot()))
+    return await asyncio.to_thread(lambda: _busy(path, _snapshot(fresh=True)))
 
 
 def _session_in(path: str, live: set[str], cwds: dict[str, str | None]) -> Problem | None:
@@ -808,8 +972,13 @@ class Job:
     problems: list[dict[str, str]] = field(default_factory=list)     # each reason with its fix
     result: dict[str, Any] = field(default_factory=dict)             # what it achieved, for the log
     cancel: bool = False
+    why_cancelled: str = "cancelled"          # or that ccpipe was being restarted
+    # Local files have been removed (archive): what an error may say depends on it.
+    removed: bool = False
     # The user has seen what archiving this one costs (the notes) and said yes.
     accept_notes: bool = False
+    # A restore asked for while the folder was still being archived.
+    queued_behind: "Job | None" = None
     # Those notes, as found by the look before the job (a stopped container
     # that uses the folder is not something the job's own scan sees).
     notes: list[dict[str, str]] = field(default_factory=list)
@@ -863,7 +1032,7 @@ def recent(limit: int = 20, path: str | None = None) -> list[dict[str, Any]]:
 
 
 _jobs: dict[str, Job] = {}
-_tasks: set[asyncio.Task[None]] = set()
+_tasks: dict[asyncio.Task[None], Job] = {}
 _one_at_a_time: asyncio.Lock | None = None
 
 
@@ -918,9 +1087,11 @@ def _run(job: Job, argvs: list[list[str]], *, cwd: str | None = None, meter: int
         base = job.done
         while any(p.poll() is None for p in procs):
             if job.cancel:
-                raise ArchiveError("cancelled")
+                raise ArchiveError(job.why_cancelled)
             job.done = base + _read_chars(procs[meter].pid)
-            time.sleep(0.5)
+            time.sleep(0.2)
+        if job.cancel:                       # it killed them, which is not their failure
+            raise ArchiveError(job.why_cancelled)
         for i, p in enumerate(procs):
             if p.returncode not in ok:
                 errs[i].seek(0)
@@ -968,6 +1139,10 @@ def _pack(job: Job, parent: str, names: list[str], target: Path, what: str, keep
     fd = os.open(target, os.O_RDONLY)
     try:
         os.fsync(fd)                              # on the archive disk, not in a cache
+        # And read from there: forget this machine's copy of it, or the
+        # check that follows would compare the tree with that.
+        with contextlib.suppress(OSError, AttributeError):
+            os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
     finally:
         os.close(fd)
 
@@ -1005,8 +1180,11 @@ def _git_info(path: str) -> dict[str, Any] | None:
 
     def git(*args: str) -> str:
         try:
-            return subprocess.run(["git", "-C", path, *args], capture_output=True, text=True,
-                                  timeout=20).stdout.strip()
+            # No optional locks: `git status` would rewrite the index.
+            # checkStat=minimal: after a restore the inodes differ, and it
+            # would otherwise read every file again (and so "use" it).
+            return subprocess.run(["git", "--no-optional-locks", "-c", "core.checkStat=minimal", "-C", path, *args],
+                                  capture_output=True, text=True, timeout=20).stdout.strip()
         except (OSError, subprocess.SubprocessError):
             return ""
 
@@ -1021,61 +1199,79 @@ def _git_info(path: str) -> dict[str, Any] | None:
 
 
 def conversation_dirs(path: str) -> list[str]:
-    """Claude's transcript folders for the project: the one for the folder
-    itself and those of folders inside it (checked against the directory
-    the transcripts themselves record: the folder names are ambiguous,
-    "a/b-c" and "a-b/c" encode alike). Names inside ~/.claude/projects."""
+    """Claude's transcript folders that belong to this project and nothing
+    else: the one for the folder itself and those of folders inside it.
+    Names inside ~/.claude/projects.
+
+    Claude names them after the path with every other character turned into
+    "-", so ``my-app``, ``my_app`` and ``my/app`` share one. What a folder
+    holds is checked against the directory its transcripts record; one that
+    is shared stays where it is (``conversations_shared_with``)."""
     own = claude_project_dir(path)
-    base = own.parent
-    out = [own.name] if own.is_dir() else []
+    out = [own.name] if own.is_dir() and not conversations_shared_with(path) else []
     try:
-        candidates = [d for d in os.scandir(base) if d.is_dir() and d.name.startswith(own.name + "-")]
+        candidates = [d for d in os.scandir(own.parent) if d.is_dir() and d.name.startswith(own.name + "-")]
     except OSError:
         return out
     for d in candidates:
-        cwd = _recorded_cwd(d.path)
-        if cwd and _under(cwd, path) and cwd != path:
+        cwds = _recorded_cwds(d.path)
+        if cwds and all(_under(c, path) for c in cwds):
             out.append(d.name)
     return sorted(out)
 
 
-def _recorded_cwd(transcripts: str) -> str | None:
+def conversations_shared_with(path: str) -> list[str]:
+    """Other folders whose conversations are in this project's transcript
+    folder: by what the transcripts say, or by simply existing."""
+    own = claude_project_dir(path)
+    if not own.is_dir():
+        return []
+    out = {c for c in _recorded_cwds(str(own)) if not _under(c, path)}
+    near = set(all_folders())
+    with contextlib.suppress(OSError):
+        near.update(e.path for e in os.scandir(os.path.dirname(path)) if e.is_dir(follow_symlinks=False))
+    out.update(p for p in near if p != path and claude_project_dir(p) == own and os.path.isdir(p))
+    return sorted(out)
+
+
+def _recorded_cwds(transcripts: str) -> set[str]:
+    """The directories that the transcripts in this folder were started in."""
+    out: set[str] = set()
     try:
-        files = sorted(f.path for f in os.scandir(transcripts) if f.name.endswith(".jsonl"))
+        files = [f.path for f in os.scandir(transcripts) if f.name.endswith(".jsonl")]
     except OSError:
-        return None
-    for path in files[:3]:
-        try:
-            with open(path, errors="replace") as f:
-                for _ in range(60):
-                    line = f.readline()
-                    if not line:
-                        break
-                    try:
-                        cwd = json.loads(line).get("cwd")
-                    except (ValueError, AttributeError):
-                        continue
-                    if isinstance(cwd, str) and cwd.startswith("/"):
-                        return cwd
-        except OSError:
-            continue
-    return None
+        return out
+    for path in files:
+        with contextlib.suppress(OSError), open(path, errors="replace") as f:
+            for _ in range(60):
+                line = f.readline()
+                if not line:
+                    break
+                try:
+                    cwd = json.loads(line).get("cwd")
+                except (ValueError, AttributeError):
+                    continue
+                if isinstance(cwd, str) and cwd.startswith("/"):
+                    out.add(os.path.realpath(cwd))
+                    break
+    return out
 
 
 def _check_archive_disk(path: str, need: int) -> Path:
     """The folder's place on the archive disk, made ready. Refuses an
     archive directory on the project's own filesystem (an unmounted share
     would otherwise fill the local disk it was meant to relieve)."""
-    dest = remote_dir(path)
     base = archive_dir()
-    assert base is not None
+    if base is None:
+        raise ArchiveError("no archive directory is set up")
     try:
         os.listdir(base)                         # wakes an automount
-        if os.stat(base).st_dev == os.stat(path).st_dev and os.environ.get(SAME_FS_ENV) != "1":
+        if os.environ.get(SAME_FS_ENV) != "1" and _same_disk(str(base), path):
             raise ArchiveError(Problem(
                 "destination", f"The archive directory {base} is on the same disk as the project: "
                 "the share isn't mounted there.",
                 " ".join(x for x in ("Mount the share, then try again.", _setup_hint()) if x)))
+        dest = _free_place(path)
         dest.mkdir(parents=True, exist_ok=True)
         vfs = os.statvfs(dest)
     except OSError as exc:
@@ -1167,7 +1363,9 @@ def _settle(path: str) -> None:
         pass
 
 
-def _do_archive(job: Job) -> None:
+def _do_archive(job: Job, last_look: Callable[[], Problem | None] | None = None) -> None:
+    """``last_look``: is anything using the folder, asked right before its
+    files are removed (``_run_job`` passes one that knows the sessions)."""
     path = job.path
     tools = _probe_tools()
     job.phase = "scanning"
@@ -1177,7 +1375,8 @@ def _do_archive(job: Job) -> None:
     if blockers:
         raise ArchiveError(blockers)
     notes = [x for x in found if x.level == "note"]
-    if notes and not job.accept_notes:
+    agreed = {n.get("code") for n in job.notes}
+    if notes and (not job.accept_notes or (agreed and any(x.code not in agreed for x in notes))):
         raise NeedsOk(notes)
     own_files_only = "foreign" not in before.problems
     if before.files == 0:
@@ -1189,7 +1388,8 @@ def _do_archive(job: Job) -> None:
             "It will be looked at again tomorrow night. It can still be archived by hand."))
     convo = conversation_dirs(path)
     convo_root = str(claude_project_dir(path).parent)
-    convo_bytes = sum(scan(os.path.join(convo_root, c)).bytes for c in convo)
+    convo_before = {c: scan(os.path.join(convo_root, c)) for c in convo}
+    convo_bytes = sum(x.bytes for x in convo_before.values())
     job.total = 2 * (before.bytes + convo_bytes)        # read once to pack, once to compare
     dest = _check_archive_disk(path, before.bytes + convo_bytes)
     tag = secrets.token_hex(4)
@@ -1214,13 +1414,19 @@ def _do_archive(job: Job) -> None:
         sha_c = _sha256(job, tmp_c) if convo else None
         after = scan(path)
         if after.digest != before.digest:
-            raise ArchiveError(Problem("changed", "Files in it changed while it was being archived.", "Nothing was changed. Something is still writing to it; try again when it is quiet."))
+            raise ArchiveError(Problem("changed", "Files in it changed while it was being archived.",
+                                       "Nothing was removed. Something is still writing to it; try again when "
+                                       "it is quiet."))
+        if any(scan(os.path.join(convo_root, c)).digest != x.digest for c, x in convo_before.items()):
+            raise ArchiveError(Problem("changed", "Claude's conversations for it changed while it was being archived.",
+                                       "Nothing was removed. A Claude is still at work on it somewhere; try again "
+                                       "when it is done."))
         job.done = job.total
         size_p = tmp_p.stat().st_size
         size_c = tmp_c.stat().st_size if convo else 0
         meta = session_meta.load()
         manifest: dict[str, Any] = {
-            "format": FORMAT, "state": "removing", "archived_at": int(time.time()), "by": job.by,
+            "format": FORMAT, "state": "removing", "owner": _me(), "archived_at": int(time.time()), "by": job.by,
             "host": socket.gethostname(), "path": path,
             "archive": {"dir": str(dest),
                         "project": {"file": "project.tar.zst", "bytes": size_p, "sha256": sha_p},
@@ -1236,6 +1442,19 @@ def _do_archive(job: Job) -> None:
             "sessions": sorted(n for n, e in meta.items() if e.get("cwd") == path),
             "tools": {"tar": tools.get("tar"), "zstd": tools.get("zstd"), "level": _level()},
         }
+        # The copy is proven. Last look before the point of no return:
+        # nothing has started to use the folder meanwhile (this took
+        # minutes), and nobody asked to stop.
+        hit = (last_look or (lambda: _busy(path, _snapshot(fresh=True))))()
+        with job.lock:
+            if job.cancel:
+                raise ArchiveError(job.why_cancelled)
+            if hit is None and (proc := _procs_in(path)):
+                hit = Problem("process", "A process is running in it.", "Stop it first.", proc)
+            if hit is not None:
+                raise ArchiveError(Problem(hit.code, f"While it was being archived: {hit.text}",
+                                           f"Nothing was removed. {hit.fix}".strip(), hit.detail, hit.command))
+            job.phase = "removing"
         os.replace(tmp_p, dest / "project.tar.zst")
         if convo:
             os.replace(tmp_c, dest / "conversations.tar.zst")
@@ -1243,38 +1462,40 @@ def _do_archive(job: Job) -> None:
             with contextlib.suppress(OSError):
                 os.unlink(dest / "conversations.tar.zst")
         _write_json(dest / "manifest.json", manifest)
+        _settle(path)
+        free_before = _free(path)
+        # From this line on the folder counts as archived.
+        _write_json(Path(path) / MANIFEST, manifest)
     except BaseException:
         for t in (tmp_p, tmp_c):
             with contextlib.suppress(OSError):
                 os.unlink(t)
-        raise
-    # The copy is proven. Last look before the point of no return: nobody
-    # asked to stop, and nothing has started up in the folder meanwhile.
-    with job.lock:
-        hit = _procs_in(path)
-        if job.cancel or hit:
-            for t in (dest / "project.tar.zst", dest / "conversations.tar.zst", dest / "manifest.json"):
+        if job.phase == "removing" and not is_archived(path):
+            # Put in its place, but the folder never became a stub: all of
+            # it is still here, and nothing points at that copy.
+            for name in ("project.tar.zst", "conversations.tar.zst", "manifest.json"):
                 with contextlib.suppress(OSError):
-                    os.unlink(t)
-            raise ArchiveError("cancelled" if job.cancel else Problem(
-                "process", f"A process started in it while it was being archived: {hit}.",
-                "Nothing was removed. Stop it, then try again."))
-        job.phase = "removing"
-    _settle(path)
-    free_before = _free(path)
-    _write_json(Path(path) / MANIFEST, manifest)
+                    os.unlink(dest / name)
+        with contextlib.suppress(OSError):
+            os.rmdir(dest)                       # a place made for nothing
+        raise
+    job.removed = True
+    _register([path])
     left = _remove_local(path, convo)
     _settle(path)
     freed = _free(path) - free_before
     manifest["state"] = "archived"
+    manifest.pop("owner", None)
     manifest["content"]["freed_bytes"] = freed if 0 < freed <= 2 * (before.bytes + convo_bytes) else None
     if left:
         manifest["content"]["left_behind"] = left
-    with open(os.path.join(path, NOTE), "w") as f:
-        f.write(_note_text(manifest))
     _write_json(Path(path) / MANIFEST, manifest)
-    with contextlib.suppress(OSError):
+    try:
+        with open(os.path.join(path, NOTE), "w") as f:
+            f.write(_note_text(manifest))
         _write_json(dest / "manifest.json", manifest)
+    except OSError as exc:                       # neither is needed to bring it back
+        log.warning("archive of %s: could not finish its notes: %s", path, exc)
     job.result = {"files": before.files, "bytes": before.bytes, "convo_bytes": convo_bytes,
                   "archive_bytes": size_p + size_c,
                   "freed": manifest["content"]["freed_bytes"], "conversations": len(convo),
@@ -1301,16 +1522,24 @@ def _move_up(src: str, dst: str) -> None:
 
 
 def _merge_conversations(tmp: str, base: str) -> None:
-    for d in list(os.scandir(tmp)):
-        target = os.path.join(base, d.name)
+    """Put the restored transcript folders back. What was made meanwhile
+    is kept; where both have a file by one name and they differ, the
+    archived one is put next to it as ``<name>.from-archive``."""
+    for e in list(os.scandir(tmp)):
+        target = os.path.join(base, e.name)
         if not os.path.lexists(target):
-            os.rename(d.path, target)
-            continue
-        for e in list(os.scandir(d.path)):          # made meanwhile: keep those, add the rest
-            t = os.path.join(target, e.name)
-            if not os.path.lexists(t):
-                os.rename(e.path, t)
-        shutil.rmtree(d.path, ignore_errors=True)
+            os.rename(e.path, target)
+        elif e.is_dir(follow_symlinks=False) and os.path.isdir(target):
+            _merge_conversations(e.path, target)
+        elif (e.is_file(follow_symlinks=False) and os.path.isfile(target)
+              and filecmp.cmp(e.path, target, shallow=False)):
+            os.unlink(e.path)
+        else:
+            spare = f"{target}.from-archive"
+            n = 2
+            while os.path.lexists(spare):
+                spare, n = f"{target}.from-archive-{n}", n + 1
+            os.rename(e.path, spare)
     os.rmdir(tmp)
 
 
@@ -1318,10 +1547,10 @@ def _do_restore(job: Job) -> None:
     path = job.path
     m = read_manifest(path)
     if m is None:
+        if job.queued_behind is not None and job.queued_behind.error:
+            return                                # the archiving it waited for came to nothing: all still here
         raise ArchiveError(Problem("state", "It isn't archived (any more): there is nothing to restore."))
-    # Where the archive is comes from the configuration, not from the
-    # manifest: that file sits in a folder anything can write to.
-    dest = remote_dir(m.get("path") or path)
+    dest = place_of(m)
     if m["state"] == "finishing":                 # unpacked already; only the move was cut short
         _finish_restore(path, m, dest)
         return
@@ -1366,7 +1595,7 @@ def _do_restore(job: Job) -> None:
             "Nothing was unpacked."))
     job.done = job.total // 2
     tmp = os.path.join(path, RESTORE_TMP + secrets.token_hex(4))
-    m["state"] = "restoring"
+    m["state"], m["owner"] = "restoring", _me()
     _write_json(Path(path) / MANIFEST, m)
     job.phase = "restoring"
     try:
@@ -1395,10 +1624,20 @@ def _do_restore(job: Job) -> None:
     except BaseException:
         shutil.rmtree(tmp, ignore_errors=True)
         m["state"] = "archived"
+        m.pop("owner", None)
         with contextlib.suppress(OSError):
             _write_json(Path(path) / MANIFEST, m)
         raise
-    job.phase = "finishing"
+    with job.lock:
+        cancelled = job.cancel
+        if not cancelled:
+            job.phase = "finishing"
+    if cancelled:
+        shutil.rmtree(tmp, ignore_errors=True)
+        m["state"] = "archived"
+        m.pop("owner", None)
+        _write_json(Path(path) / MANIFEST, m)
+        raise ArchiveError(job.why_cancelled)
     m["state"] = "finishing"
     m["restore_tmp"] = os.path.basename(tmp)
     _write_json(Path(path) / MANIFEST, m)
@@ -1406,8 +1645,28 @@ def _do_restore(job: Job) -> None:
     job.done = job.total
 
 
+def _mark_restored(dest: Path, m: dict[str, Any]) -> None:
+    """From here on the archive is a spare copy, which cleanup() removes
+    after a while. Not while another folder's stub still points at it (this
+    one may have been a copy of an archived folder), and only if it really
+    is the archive this manifest was made with."""
+    target = dest / "manifest.json"
+    try:
+        there = json.loads(target.read_text())
+        if there["archive"]["project"]["sha256"] != m["archive"]["project"]["sha256"]:
+            return
+        if dest.name in _referenced():
+            log.info("%s is kept: another archived folder still points at it", dest)
+            return
+        there.update(state="restored", restored_at=int(time.time()))
+        there.pop("owner", None)
+        _write_json(target, there)
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        log.warning("could not mark %s as restored: %s", dest, exc)
+
+
 def _finish_restore(path: str, m: dict[str, Any], dest: Path | None) -> None:
-    tmp = os.path.join(path, str(m.get("restore_tmp") or ""))
+    tmp = os.path.join(path, os.path.basename(str(m.get("restore_tmp") or "")))
     if os.path.basename(tmp).startswith(RESTORE_TMP) and os.path.isdir(tmp):
         _move_up(tmp, path)
     for name in STUB:
@@ -1418,62 +1677,124 @@ def _finish_restore(path: str, m: dict[str, Any], dest: Path | None) -> None:
     if (got.files, got.bytes) != (want["files"], want["bytes"]):
         log.warning("restored %s has %d files / %d bytes, the manifest recorded %d / %d", path,
                     got.files, got.bytes, want["files"], want["bytes"])
+    _register([], [path])
     if dest is not None:
-        # Kept for a while as a spare copy; cleanup() removes it later.
-        with contextlib.suppress(OSError, ArchiveError):
-            _write_json(dest / "manifest.json", {**m, "state": "restored", "restored_at": int(time.time())})
+        _mark_restored(dest, m)
     job_now = _jobs.get(path)
     if job_now is not None and job_now.active:
         job_now.result = {"files": got.files, "bytes": got.bytes}
     log.info("restored %s: %d files, %.2f GB", path, got.files, got.bytes / 2**30)
 
 
+def _went_wrong(job: Job, exc: Exception) -> str:
+    """What an unforeseen error means for the files, which depends on how
+    far the job had got."""
+    if job.kind == "archive" and job.removed:
+        state = ("Its archive was complete and checked before anything was removed, so nothing is lost: open its "
+                 "session, or use restore, to bring it back")
+    elif job.kind == "archive":
+        state = "Nothing was removed"
+    elif job.phase == "finishing":
+        state = "Its files are unpacked in the folder but not all in place yet: try again to finish it"
+    else:
+        state = "Its archive is untouched"
+    return f"Something unexpected went wrong: {exc}. {state}. The details are in ccpipe's log."
+
+
 async def _run_job(job: Job) -> None:
     global _one_at_a_time
     if _one_at_a_time is None:
         _one_at_a_time = asyncio.Lock()
+    loop = asyncio.get_running_loop()
+
+    def last_look() -> Problem | None:
+        asked = asyncio.run_coroutine_threadsafe(in_use(job.path), loop)
+        try:
+            return asked.result(timeout=90)
+        except TimeoutError:
+            asked.cancel()
+            return Problem("unknown", "It couldn't be checked whether something is using it.", "Try again later.")
+
     try:
         async with _one_at_a_time:
             if job.cancel:
-                raise ArchiveError("cancelled")
+                raise ArchiveError(job.why_cancelled)
             if job.kind == "archive":
                 busy = await in_use(job.path)
                 if busy:
                     raise ArchiveError(busy)
-            await asyncio.to_thread(_do_archive if job.kind == "archive" else _do_restore, job)
+                await asyncio.to_thread(_do_archive, job, last_look)
+            else:
+                await asyncio.to_thread(_do_restore, job)
+    except asyncio.CancelledError:
+        # The app is going down and couldn't wait (see shutdown()). The
+        # thread may still be at it; recover() sorts it out next time.
+        _stop_job(job, INTERRUPTED)
+        job.error = INTERRUPTED
+        raise
     except ArchiveError as exc:
         job.error = exc.full()
         job.problems = [x.public() for x in exc.problems]
         log.warning("%s of %s failed: %s", job.kind, job.path, exc)
     except Exception as exc:
-        job.error = f"Something unexpected went wrong: {exc}. Nothing was removed; the details are in ccpipe's log."
+        job.error = _went_wrong(job, exc)
         job.problems = [{"code": "bug", "text": job.error, "fix": ""}]
         log.exception("%s of %s failed", job.kind, job.path)
     finally:
         job.finished = time.time()
         job.phase = "failed" if job.error else "done"
         _checks.pop(job.path, None)                    # whatever was known about it is out of date
-        if job.error != "cancelled":
+        # (A restore that found nothing to do has no result to tell of.)
+        if job.error != "cancelled" and (job.error or job.result):
             with contextlib.suppress(Exception):
-                await asyncio.to_thread(_record, job)
+                _record(job)
+
+
+INTERRUPTED = "ccpipe was restarted while this was running. Nothing is lost; start it again."
+
+
+def _stop_job(job: Job, why: str = "cancelled") -> bool:
+    """Ask a job to stop. False when it is past the point of no return."""
+    if not job.active:
+        return False
+    with job.lock:
+        if job.phase in ("removing", "finishing"):
+            return False                           # let it finish
+        job.cancel, job.why_cancelled = True, why
+    for p in list(job.procs):
+        with contextlib.suppress(OSError):
+            p.kill()
+    return True
+
+
+async def shutdown(wait_s: float = 12.0) -> None:
+    """The app is going down: stop what can be stopped (seconds, and
+    nothing is changed) and give what can't a moment to finish. Without
+    this the process hung on the packing thread until systemd killed it."""
+    running = [(t, j) for t, j in _tasks.items() if not t.done()]
+    for _t, job in running:
+        _stop_job(job, INTERRUPTED)
+    if running:
+        await asyncio.wait([t for t, _j in running], timeout=wait_s)
 
 
 def _start(path: str, kind: str, by: str) -> Job:
     cur = _jobs.get(path)
-    if cur is not None and cur.active:
+    if cur is not None and cur.active and cur.kind == kind:
         return cur
-    job = Job(path=path, kind=kind, by=by)
+    # Another kind at work on it: this one waits its turn (one at a time).
+    job = Job(path=path, kind=kind, by=by, queued_behind=cur if cur is not None and cur.active else None)
     _jobs[path] = job
     task = asyncio.create_task(_run_job(job))
-    _tasks.add(task)
-    task.add_done_callback(_tasks.discard)
+    _tasks[task] = job
+    task.add_done_callback(lambda t: _tasks.pop(t, None))
     for old in [p for p, j in _jobs.items() if not j.active and time.time() - (j.finished or 0) > 3600]:
         _jobs.pop(old, None)
     return job
 
 
 async def start_archive(path: str, by: str = "manual", unused_days: int = 0,
-                        accept_notes: bool = False) -> Job:
+                        accept_notes: bool = False, seen: list[str] | None = None) -> Job:
     """Queue the folder for archiving. ArchiveError if that is out of the
     question from the start; what needs a look at the files is found by
     the job (its ``error``)."""
@@ -1494,8 +1815,11 @@ async def start_archive(path: str, by: str = "manual", unused_days: int = 0,
     check = _checks.get(path) or {}
     if check.get("problems"):
         raise ArchiveError([_problem(x) for x in check["problems"]])
-    if check.get("notes") and not accept_notes:
-        raise NeedsOk([_problem(x) for x in check["notes"]])
+    notes = check.get("notes") or []
+    # ``seen``: the ones the user agreed to. One that has turned up since
+    # was not among them, whatever else was accepted.
+    if notes and (not accept_notes or (seen is not None and any(n["text"] not in seen for n in notes))):
+        raise NeedsOk([_problem(x) for x in notes])
     job = _start(path, "archive", by)
     job.unused_days = unused_days
     job.accept_notes = accept_notes
@@ -1503,20 +1827,48 @@ async def start_archive(path: str, by: str = "manual", unused_days: int = 0,
     return job
 
 
-def release_for_use(path: str) -> None:
-    """The folder is about to be used (a session is starting in it): stop
-    an archive job that is still only copying. ArchiveError when it is
-    already being removed; the caller should try again shortly."""
-    job = _jobs.get(os.path.realpath(path))
-    if job is not None and job.active and job.kind == "archive" and not cancel(path):
-        raise ArchiveError(Problem("busy", "Its files are being moved to the archive right now.",
-                                   "Wait a moment, then open it again: it will be restored."))
+def holder(path: str | None) -> str | None:
+    """The folder, this one or one it is in, that is archived or has a job
+    at work on it: what has to come back before *path* can be used (which
+    may not exist until then)."""
+    if not path:
+        return None
+    home = os.path.realpath(str(Path.home()))
+    p = os.path.normpath(path)
+    while p not in ("/", home):
+        job = _jobs.get(p)
+        if (job is not None and job.active) or is_archived(p):
+            return p
+        p = os.path.dirname(p)
+    return None
+
+
+def open_for_use(path: str) -> bool:
+    """A session is about to start in this folder. True: go ahead (an
+    archive job that was still only copying has been stopped). False: it is
+    on its way back from the archive; ask again when that is done.
+    ArchiveError: it can't be brought back."""
+    root = holder(path)
+    if root is None:
+        return True
+    job = _jobs.get(root)
+    if job is not None and job.active:
+        if job.kind == "restore":
+            return False
+        if _stop_job(job):
+            return True
+    start_restore(root)
+    return False
 
 
 def start_restore(path: str) -> Job:
     """Start (or join) the restore of an archived folder."""
     path = os.path.realpath(path)
-    if not is_archived(path):
+    job = _jobs.get(path)
+    # (While its files are being removed it is as good as archived: the
+    # restore waits for that to finish.)
+    leaving = job is not None and job.active and job.kind == "archive" and job.phase == "removing"
+    if not is_archived(path) and not leaving:
         raise ArchiveError(Problem("state", "It isn't archived, so there is nothing to restore."))
     where = destination(path)
     if not where["ok"]:
@@ -1528,16 +1880,7 @@ def start_restore(path: str) -> Job:
 
 def cancel(path: str) -> bool:
     job = _jobs.get(os.path.realpath(path))
-    if job is None or not job.active:
-        return False
-    with job.lock:
-        if job.phase in ("removing", "finishing"):
-            return False                           # past the point of no return: let it finish
-        job.cancel = True
-    for p in job.procs:
-        with contextlib.suppress(OSError):
-            p.kill()
-    return True
+    return job is not None and _stop_job(job)
 
 
 def info(path: str | None) -> dict[str, Any] | None:
@@ -1548,7 +1891,7 @@ def info(path: str | None) -> dict[str, Any] | None:
     m = read_manifest(path)
     if m is None and (job is None or (not job.active and not job.error)):
         return None
-    out: dict[str, Any] = {"state": m["state"] if m else None}
+    out: dict[str, Any] = {"state": m["state"] if m else None, "path": path}
     if m:
         c = m.get("content") or {}
         out.update(at=m.get("archived_at"), by=m.get("by"), bytes=c.get("bytes"), files=c.get("files"),
@@ -1556,6 +1899,12 @@ def info(path: str | None) -> dict[str, Any] | None:
     if job is not None and (job.active or job.error):
         out["job"] = job.public()
     return out
+
+
+def session_info(cwd: str | None) -> dict[str, Any] | None:
+    """``info`` for the folder a session lives in, or the archived one that
+    folder is in (its ``path`` says which)."""
+    return info(holder(cwd) or cwd)
 
 
 # ─── after a crash, and old copies ────────────────────────────────────────
@@ -1566,6 +1915,9 @@ def recover(paths: list[str]) -> None:
         m = read_manifest(path)
         if m is None:
             continue
+        if m["state"] != "archived" and _owner_alive(m):
+            continue                               # another ccpipe is at work on it right now
+        m.pop("owner", None)
         try:
             if m["state"] == "removing":
                 # The copy was proven before anything was removed: it IS
@@ -1591,8 +1943,9 @@ def cleanup() -> None:
     base = archive_dir()
     if base is None:
         return
-    host = base / (re.sub(r"[^A-Za-z0-9._-]+", "_", socket.gethostname()) or "host")
+    host = base / _host_name()
     now = time.time()
+    needed = _referenced()
     try:
         slots = [d for d in os.scandir(host) if d.is_dir(follow_symlinks=False)]
     except OSError:
@@ -1603,6 +1956,8 @@ def cleanup() -> None:
                 if ".tmp-" in f.name and now - f.stat().st_mtime > 2 * 86400:
                     os.unlink(f.path)
             m = json.loads(Path(d.path, "manifest.json").read_text())
+            if d.name in needed:
+                continue                           # an archived folder still points at it
             if m.get("state") == "restored" and now - int(m.get("restored_at", now)) > keep_days() * 86400:
                 shutil.rmtree(d.path)
                 log.info("removed the spare copy of %s (restored %d days ago)", m.get("path"),
@@ -1616,6 +1971,18 @@ def known_paths() -> list[str]:
     out = {e["cwd"] for e in session_meta.load().values() if e.get("cwd")}
     out.update(e["cwd"] for e in sticky.load().values() if e.get("cwd"))
     return sorted(out)
+
+
+def all_folders() -> list[str]:
+    """Every folder that is or could be archived: where sessions live, the
+    folders next to those, and the ones on record as archived."""
+    known = known_paths()
+    out = set(known) | set(_registry())
+    for root in _project_roots(known):
+        with contextlib.suppress(OSError):
+            out.update(e.path for e in os.scandir(root)
+                       if e.is_dir(follow_symlinks=False) and not e.name.startswith("."))
+    return sorted(p for p in out if os.path.isdir(p))
 
 
 # ─── which folders, and the nightly pass ──────────────────────────────────
@@ -1684,7 +2051,7 @@ async def survey(paths: list[str], *, force: bool = False) -> None:
     live = {s.name for s in sessions} if complete else set()
     meta = await asyncio.to_thread(session_meta.load)
     cwds = {n: e.get("cwd") for n, e in meta.items()}
-    snap = await asyncio.to_thread(_snapshot)
+    snap = await asyncio.to_thread(_snapshot, force)
     for path in todo:
         try:
             _checks[path] = await asyncio.to_thread(_check, path, live, cwds, snap)
@@ -1736,6 +2103,10 @@ async def overview(folders: bool = True, *, look: bool = True) -> list[dict[str,
                     continue
                 for k in kids:
                     paths.setdefault(k, {"sessions": [], "sticky": False, "running": False, "last_used": 0})
+        # An archived one is always listed: it has to be possible to get it back.
+        for k in _registry():
+            if is_archived(k):
+                paths.setdefault(k, {"sessions": [], "sticky": False, "running": False, "last_used": 0})
         now = time.time()
         out = []
         for path, item in sorted(paths.items()):
@@ -1799,14 +2170,15 @@ async def preflight(path: str) -> dict[str, Any]:
         out.update(bytes=check.get("bytes"), files=check.get("files"),
                    blockers=list(check.get("problems") or []), notes=list(check.get("notes") or []))
 
-        def convo() -> dict[str, int]:
+        def convo() -> dict[str, Any]:
             names = conversation_dirs(path)
             base = str(claude_project_dir(path).parent)
             size = 0
             for c in names:
                 with contextlib.suppress(ArchiveError):
                     size += scan(os.path.join(base, c)).bytes
-            return {"count": len(names), "bytes": size}
+            return {"count": len(names), "bytes": size,
+                    "shared_with": [_short(x) for x in conversations_shared_with(path)]}
 
         out["conversations"] = await asyncio.to_thread(convo)
     if not where["ok"]:
@@ -1844,7 +2216,7 @@ async def details(path: str) -> dict[str, Any]:
             "state": m["state"], "at": m.get("archived_at"), "by": m.get("by"), "host": m.get("host"),
             "files": c.get("files"), "folders": c.get("dirs"), "links": c.get("symlinks"),
             "bytes": c.get("bytes"), "freed": freed, "left_behind": c.get("left_behind"),
-            "where": str(remote_dir(m.get("path") or path)),
+            "where": str(place_of(m)),
             "project_file": a["project"]["file"], "project_bytes": a["project"]["bytes"],
             "sha256": a["project"]["sha256"],
             "conversations": ({"bytes": conv["bytes"], "plain_bytes": conv.get("plain_bytes"),
@@ -1907,8 +2279,13 @@ async def run() -> None:
     """Background loop (started by the app lifespan): tidy after a crash,
     then the nightly pass in the hour set in Settings → Sessions."""
     from . import config as app_config
+    def tidy() -> None:
+        folders = all_folders()
+        recover(folders)
+        _register([p for p in folders if is_archived(p)])
+
     with contextlib.suppress(Exception):
-        await asyncio.to_thread(recover, known_paths())
+        await asyncio.to_thread(tidy)
     last_day = -1
     while True:
         try:

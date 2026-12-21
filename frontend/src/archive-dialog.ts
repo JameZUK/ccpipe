@@ -28,7 +28,9 @@ interface Preflight {
   can: boolean;
   bytes: number | null;
   files: number | null;
-  conversations: { count: number; bytes: number };
+  /** `shared_with`: other folders whose conversations are in the same
+   *  Claude folder, which therefore stays here (absent: an older backend). */
+  conversations: { count: number; bytes: number; shared_with?: string[] };
   destination: { ok: boolean; text: string; fix: string };
   blockers: ArchiveProblem[];
   notes: ArchiveProblem[];
@@ -112,7 +114,7 @@ export function openArchiveDialog(path: string, name: string, onDone: () => void
     foot.replaceChildren(button("Close", "", close));
   };
 
-  const render = (d: Preflight): void => {
+  const render = (d: Preflight, again = false): void => {
     body.replaceChildren();
     foot.replaceChildren();
     const size = d.bytes !== null ? `${fmtBytes(d.bytes)} in ${(d.files ?? 0).toLocaleString()} files` : "";
@@ -132,20 +134,30 @@ export function openArchiveDialog(path: string, name: string, onDone: () => void
     body.append(h("p", "arch-dialog__lead", `${size}${convo} will move to ${d.destination.text}.`));
     body.append(h("p", "arch-dialog__dim", "The copy is checked there before anything is removed here. "
       + "It comes back when you open its session."));
+    const shared = d.conversations.shared_with ?? [];
+    if (shared.length) {
+      body.append(h("p", "arch-dialog__dim", `Claude's conversations for it stay here: Claude keeps them in one folder with those of ${shared.join(", ")}.`));
+    }
     if (d.notes.length) {
-      body.append(h("p", "arch-dialog__lead", "Good to know first:"), problemCards(d.notes));
+      body.append(h("p", "arch-dialog__lead", again ? "Something has come up since. Good to know first:"
+        : "Good to know first:"), problemCards(d.notes));
     }
     const go = button(d.notes.length ? "Archive anyway" : "Archive", "btn--primary", async () => {
       go.disabled = true;
       go.textContent = "starting…";
       try {
-        await apiJson("/api/archive/archive", { method: "POST", body: JSON.stringify({ path, accept: true }) });
+        // Only what is on the screen is accepted. The server looks again; a
+        // cost that has turned up since comes back as needs_ok, to be shown.
+        await apiJson("/api/archive/archive",
+          { method: "POST", body: JSON.stringify({ path, accept: d.notes.length > 0, seen: d.notes.map((n) => n.text) }) });
         close();
         onDone();
       } catch (err) {
         // Something changed since the look: show what the server found now.
-        const b = err instanceof ApiError ? err.body as { blockers?: ArchiveProblem[] } | undefined : undefined;
+        const b = err instanceof ApiError
+          ? err.body as { blockers?: ArchiveProblem[]; notes?: ArchiveProblem[]; needs_ok?: boolean } | undefined : undefined;
         if (b?.blockers?.length) render({ ...d, can: false, blockers: b.blockers });
+        else if (b?.needs_ok && b.notes?.length) render({ ...d, notes: b.notes }, true);
         else fail((err as Error).message);
       }
     });

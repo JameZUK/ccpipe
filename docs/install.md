@@ -12,7 +12,7 @@
 ## Requirements
 
 - Python 3.11+
-- Node 20+ (to build the frontend only)
+- Node 20.19+ or 22.12+ (to build the frontend only)
 - `tmux` on PATH
 - The `claude` CLI, installed and logged in (run `claude` once
   interactively to sign in)

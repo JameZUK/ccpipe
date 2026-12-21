@@ -18,7 +18,8 @@ holds (``blocked`` says which doesn't):
   idle: not working, not waiting for an answer, no background shell or
   MCP task;
 * nothing else in the session is running or using CPU, and no terminal
-  or tile has it open (lifecycle.busy_reason);
+  or tile has it open. Looked at when it is about to happen, not taken
+  from the last idle check, which can be a minute old;
 * it has been like that for SETTLE_S (by itself only; a restart you ask
   for skips the wait and doesn't mind an open terminal);
 * its conversation is known and its transcript is there, so the restart
@@ -55,8 +56,8 @@ CHECK_S = 60
 VERSION_EVERY_S = 600
 SETTLE_S = 600
 _VERSION_RE = re.compile(r"\b(\d+)\.(\d+)\.(\d+)\b")
-# Reasons from lifecycle.busy_reason that a restart you asked for ignores.
-_MANUAL_OK = ("open in a terminal", "recent output")
+# Reasons from lifecycle.busy_reasons that a restart you asked for ignores.
+_MANUAL_OK = (lifecycle.OPEN, lifecycle.OUTPUT)
 _STATUS_WHY = {"busy": "Claude is working", "waiting": "Claude is waiting for an answer",
                "shell": "a background task is running", "mcp": "an MCP task is running"}
 
@@ -86,8 +87,10 @@ async def installed_version(fresh: bool = False) -> str | None:
 
 def blocked_reason(s: tmux.TmuxSession, procs: list[tmux.ClaudeProc], panes: int,
                    life: dict[str, Any] | None, meta: dict[str, Any], now: float,
-                   manual: bool = False) -> str | None:
-    """Why this session can't be restarted right now; None = it can."""
+                   manual: bool = False, running: str | None = None) -> str | None:
+    """Why this session can't be restarted right now; None = it can.
+    ``life`` is the last idle check (up to a minute old), ``running`` what
+    is running in it at this moment (lifecycle.running_in)."""
     if len(procs) != 1:
         return "more than one Claude is running in it"
     if s.windows > 1 or panes > 1:
@@ -99,10 +102,16 @@ def blocked_reason(s: tmux.TmuxSession, procs: list[tmux.ClaudeProc], panes: int
         return _STATUS_WHY["waiting"]
     if life is None:
         return "not checked yet"
-    busy = life.get("busy")
-    if busy and not (manual and busy in _MANUAL_OK):
-        return busy
-    if not manual and now - life.get("idle_since", now) < SETTLE_S:
+    if running:
+        return running
+    if not manual and s.clients > 0:
+        return lifecycle.OPEN
+    reasons = life.get("reasons") or ([life["busy"]] if life.get("busy") else [])
+    why = next((r for r in reasons if not (manual and r in _MANUAL_OK)), None)
+    if why:
+        return why
+    idle_since = max(life.get("idle_since", now), s.activity)
+    if not manual and now - idle_since < SETTLE_S:
         return f"idle for less than {SETTLE_S // 60} minutes"
     if proc.job:
         idle = tmux.job_idle(proc.job)
@@ -118,18 +127,21 @@ def blocked_reason(s: tmux.TmuxSession, procs: list[tmux.ClaudeProc], panes: int
     return None
 
 
-async def survey(manual: str | None = None) -> dict[str, dict[str, Any]]:
+async def survey(manual: str | None = None) -> dict[str, dict[str, Any]] | None:
     """session → {"from", "to", "blocked"} for every session with a Claude
-    older than the installed one. ``manual``: judge that session as for a
-    restart the user asked for."""
+    older than the installed one; None when that couldn't be looked at
+    (which is not the same as none being behind). ``manual``: judge that
+    session as for a restart the user asked for."""
     target = await installed_version()
     want = parse_version(target)
     if want is None:
-        return {}
+        return None
     sessions, complete = await tmux.list_sessions_checked()
     if not complete:
-        return {}
+        return None
     procs, panes = await asyncio.gather(tmux.claude_procs(), tmux.all_panes())
+    table: proctree.Table | None = None
+    roots: dict[str, list[int]] = {}
     meta = await asyncio.to_thread(session_meta.load)
     life = lifecycle.status()
     now = time.time()
@@ -139,10 +151,14 @@ async def survey(manual: str | None = None) -> dict[str, dict[str, Any]]:
         old = [p for p in mine if (parse_version(p.version) or want) < want]
         if not old:
             continue
+        if table is None:
+            roots = await tmux.session_roots()
+            table = await asyncio.to_thread(proctree.snapshot)
+        running, _pids = lifecycle.running_in(roots.get(s.name, []), table)
         out[s.name] = {
             "from": old[0].version, "to": target,
             "blocked": blocked_reason(s, mine, len(panes.get(s.name, [])), life.get(s.name),
-                                      meta.get(s.name, {}), now, manual == s.name),
+                                      meta.get(s.name, {}), now, manual == s.name, running),
         }
     return out
 
@@ -155,7 +171,10 @@ def status(name: str) -> dict[str, Any] | None:
 async def restart(name: str, manual: bool = False) -> None:
     """Restart session *name* on the installed version, if that is safe now."""
     global _status
-    st = (await survey(name if manual else None)).get(name)
+    seen = await survey(name if manual else None)
+    if seen is None:
+        raise lifecycle.LifecycleError(503, "the versions couldn't be checked just now; try again in a moment")
+    st = seen.get(name)
     if st is None:
         raise lifecycle.LifecycleError(409, "it is already on the installed version")
     if st["blocked"]:
@@ -169,7 +188,10 @@ async def restart(name: str, manual: bool = False) -> None:
 
 async def _pass() -> None:
     global _status
-    _status = await survey()
+    seen = await survey()
+    if seen is None:
+        return                                  # couldn't look: what is known stands, tried ones included
+    _status = seen
     for gone in set(_tried) - set(_status):
         _tried.pop(gone, None)
     if not app_config.load().sessions.auto_update:

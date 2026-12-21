@@ -133,7 +133,15 @@ def _patch_deps(monkeypatch):
     monkeypatch.setattr(wsmod, "_capture_replay_history", _no_replay)
     monkeypatch.setattr(wsmod, "_pane_state_now", _no_state)
     monkeypatch.setattr(wsmod, "_wait_for_initial_resize", _resize)
-    monkeypatch.setattr(wsmod, "_build_tts_filter", _tts_filter)
+    async def _scope(session):
+        scope = wsmod._TtsScope(session, "")
+        monkeypatch.setattr(scope, "look", _true_look)
+        return scope
+
+    async def _true_look():
+        return None
+
+    monkeypatch.setattr(wsmod, "_build_tts_filter", _scope)
     monkeypatch.setattr(wsmod, "PtyProcess", _FakePty)
     monkeypatch.setattr(wsmod, "pump", _pump_forever)
     monkeypatch.setattr(wsmod.control_client, "subscribe", lambda *a, **k: _FakeSub())

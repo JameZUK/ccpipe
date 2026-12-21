@@ -47,7 +47,12 @@ pip install -e ".[dev]"
 pytest -v
 ```
 
-The suite is ~310 cases; about 95 are skipped by default because they
+The tests have a home directory, a state directory and a tmux server of
+their own (`tests/conftest.py`), so they can run next to a live ccpipe.
+Some start the whole app: without that they would run its idle stop,
+update restarts and archive recovery on your real sessions.
+
+The suite is ~800 cases; about 95 are skipped by default because they
 require live credentials or external services. Set
 `CCPIPE_TEST_PASSWORD`, `CCPIPE_EXTERNAL_BASE`, etc. to enable them
 (see `tests/test_external_security.py` for the env-var list).

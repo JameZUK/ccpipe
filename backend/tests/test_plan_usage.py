@@ -167,7 +167,23 @@ def _fake_claude(tmp_path, out: str, code: int = 0, sleep: float = 0) -> list[st
     return [sys.executable, str(script), "-p", "/usage"]
 
 
-def test_poll_success_saves_and_reloads(state, monkeypatch):
+class _Clock:
+    """``time`` as of when the report above was captured (its limits reset
+    on 2026-11-06, after which they read 0 %)."""
+    def time(self) -> float:
+        return 1_793_700_000.0
+
+    def __getattr__(self, name):
+        return getattr(time, name)
+
+
+@pytest.fixture
+def then(monkeypatch):
+    monkeypatch.setattr(pu, "time", _Clock())
+    return pu.time.time()
+
+
+def test_poll_success_saves_and_reloads(state, monkeypatch, then):
     monkeypatch.setattr(pu, "_claude_argv", lambda: _fake_claude(state, stream()))
     asyncio.run(pu.poll_once())
     snap = pu.snapshot()
@@ -360,6 +376,9 @@ def test_recorder_prefers_the_projects_status_line(tmp_path):
     (proj / ".claude").mkdir(parents=True)
     (proj / ".claude" / "settings.json").write_text(json.dumps({"statusLine": {"command": "echo project"}}))
     data = {"workspace": {"project_dir": str(proj)}}
+    # Not before you have told Claude that you trust the folder…
+    assert _run_recorder(tmp_path, data, {"CLAUDE_CONFIG_DIR": str(home)}).stdout == b"user\n"
+    (home / ".claude.json").write_text(json.dumps({"projects": {str(proj): {"hasTrustDialogAccepted": True}}}))
     r = _run_recorder(tmp_path, data, {"CLAUDE_CONFIG_DIR": str(home)})
     assert r.stdout == b"project\n"
     (proj / ".claude" / "settings.local.json").write_text(json.dumps({"statusLine": {"command": "echo local"}}))
@@ -393,7 +412,7 @@ def test_recorder_ignores_the_sessions_directory(tmp_path):
 
 # ── /api/system ──────────────────────────────────────────────────────────
 
-def test_api_system_carries_plan_and_context(state, tmp_path, monkeypatch):
+def test_api_system_carries_plan_and_context(state, tmp_path, monkeypatch, then):
     from fastapi.testclient import TestClient
     s = tmp_path / "s"
     s.mkdir()
@@ -411,7 +430,7 @@ def test_api_system_carries_plan_and_context(state, tmp_path, monkeypatch):
     c = TestClient(m.app)
     H = {"X-Requested-By": "ccpipe"}
     assert c.post("/api/auth/login", headers=H, json={"username": "alice", "password": "letmein"}).status_code == 200
-    monkeypatch.setattr(pu, "_usage", _usage(at=time.time()))
+    monkeypatch.setattr(pu, "_usage", _usage(at=then))
     monkeypatch.setattr(pu, "_loaded", True)
 
     async def query(cmd, timeout=0.5):

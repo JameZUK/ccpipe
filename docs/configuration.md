@@ -347,16 +347,29 @@ a directory on another disk or a mounted network share (ccpipe needs GNU
 2. Its files are packed (`tar` + `zstd`) straight into the archive
    directory. Claude's conversations for it (`~/.claude/projects/…`) go
    into a second archive next to it.
-3. The copy is checked before anything local is touched: it is unpacked
-   again and compared with the folder byte for byte, hashed (SHA-256),
-   and the folder is scanned once more to be sure nothing changed
-   meanwhile.
+3. The copy is checked before anything local is touched: it is read back
+   from the archive disk (not from this machine's cache of what it just
+   wrote), unpacked and compared with the folder byte for byte, hashed
+   (SHA-256), and the folder is scanned once more to be sure nothing
+   changed meanwhile. Then ccpipe looks again whether anything has started
+   to use the folder: a session, a process, a container.
 4. The local files are removed. Two files stay in the folder:
    `.ccpipe-archive.json` (when, hash, sizes, file count, git commit and
    remotes, session names) and `ARCHIVED-BY-CCPIPE.md`, which says how to
    restore it, with or without ccpipe.
 
-**Bringing it back.** Opening the session restores the project first;
+**Renaming and copying an archived folder** is fine: the stub in it knows
+which archive is its own. An archive is never overwritten, and never
+cleaned up, while a folder ccpipe knows of still points at it. A new
+project under an old name gets a place of its own.
+
+**Conversations that stay.** Claude names the folder it keeps a project's
+conversations in after the path, with everything but letters and digits
+turned into `-`, so `my-app` and `my_app` share one. Such a folder is left
+where it is, and the dialog says so.
+
+**Bringing it back.** Opening the session, or one that lives in a
+subfolder, restores the project first;
 the session list shows the progress and opens the session when it is
 done. The archive's hash is checked before it is unpacked. The copy in
 the archive directory is kept for `CCPIPE_ARCHIVE_KEEP_DAYS` afterwards.
@@ -376,7 +389,8 @@ opens a dialog that looks at the folder first. Two kinds of findings:
 - *Good to know* (it can be archived, by hand, once you've seen it):
   files of another user that can be read and removed come back owned by
   ccpipe's user; a stopped Docker container that uses the folder would
-  find it empty if started meanwhile. The button then reads "Archive
+  find it empty if started meanwhile; a running one that mounts a folder
+  the project is in may be using it. The button then reads "Archive
   anyway". The nightly pass leaves such projects for you.
 
 If the archive directory itself isn't there (the share isn't mounted),

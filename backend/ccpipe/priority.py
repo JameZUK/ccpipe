@@ -196,24 +196,81 @@ def _meminfo() -> dict[str, int]:
 
 # ─── what a scope should have ─────────────────────────────────────────────
 
+def _orphans(known: set[Path], never: set[str]) -> list[Path]:
+    """Scopes carrying our marker (or that this process changed) that no
+    pane is in any more: the pane was closed while something in it runs on
+    (a Claude background session, under Claude's daemon). Nobody would ever
+    put those back. One that still has a pane of ANY tmux server is that
+    server's ccpipe's business, not an orphan."""
+    parents = {Path(p).parent for p in _ours} | {s.parent for s in known}
+    me = _cgroup_path(os.getpid())
+    if me and "/app.slice/" in me + "/":
+        parents.add(CGROUP_ROOT / (me.split("/app.slice/")[0] + "/app.slice").lstrip("/"))
+    out: list[Path] = []
+    for parent in parents:
+        try:
+            scopes = [Path(e.path) for e in os.scandir(parent) if _SCOPE_RE.match(e.name)]
+        except OSError:
+            continue
+        for scope in scopes:
+            if scope in known or "/" + str(scope.relative_to(CGROUP_ROOT)) in never:
+                continue
+            if str(scope) not in _ours and _read_int(scope / "cpu.weight") != BG_WEIGHT:
+                continue
+            if not any(_child_of_tmux(p) for p in _pids(scope)):
+                out.append(scope)
+    return sorted(set(out))
+
+
+def _child_of_tmux(pid: int) -> bool:
+    try:
+        parent = tmux._read_ppid(pid)
+        return Path(f"/proc/{parent}/comm").read_text().startswith("tmux")
+    except (OSError, ValueError, IndexError):
+        return False
+
+
 def _survey(panes: dict[str, list[int]], wanted: set[str],
             never: set[str]) -> tuple[dict[str, list[Path]], list[Path], bool]:
     """(background session → its scopes, scopes to put back, any scope seen).
 
     To put back: a scope of a session that isn't background but carries
-    our marker, or that this process changed."""
+    our marker, or that this process changed; and one whose pane is gone."""
     background: dict[str, list[Path]] = {}
+    known: set[Path] = set()
     restore: list[Path] = []
     seen = False
     for name, pids in panes.items():
         scopes = {s for s in (_scope_dir(p, never) for p in pids) if s is not None}
         seen = seen or bool(scopes)
+        known |= scopes
         if name in wanted:
             background[name] = sorted(scopes)
         else:
             restore.extend(s for s in sorted(scopes)
                            if str(s) in _ours or _read_int(s / "cpu.weight") == BG_WEIGHT)
+    restore.extend(_orphans(known, never))
     return background, restore, seen
+
+
+def _unmark(owners: dict[int, str], wanted: set[str]) -> None:
+    """A Claude started from a background session's scope is born "first to
+    be killed", and keeps that when it moves to (or was always meant for) a
+    normal session. Put it back to what everything else has."""
+    base = _own_oom_adj()
+    if base is None or base >= BG_OOM_ADJ:
+        return
+    table: proctree.Table | None = None
+    for pid, name in owners.items():
+        if name in wanted or _read_int(Path(f"/proc/{pid}/oom_score_adj")) != BG_OOM_ADJ:
+            continue
+        if table is None:
+            table = proctree.snapshot()
+        for p in table.subtree(pid):
+            path = Path(f"/proc/{p}/oom_score_adj")
+            with contextlib.suppress(OSError):
+                if _read_int(path) == BG_OOM_ADJ:
+                    path.write_text(str(base))
 
 
 def _adopt(owners: dict[int, str], panes: dict[str, list[int]], never: set[str]) -> int:
@@ -377,7 +434,7 @@ async def _tick() -> None:
         return
     meta = await asyncio.to_thread(session_meta.load)
     wanted = {name for name, entry in meta.items() if level_of(entry) == "background"}
-    if not wanted and not _dirty and not await asyncio.to_thread(tmux._read_bg):
+    if not wanted and not _dirty and not _ours and not await asyncio.to_thread(tmux._read_bg):
         _held.clear()
         return                              # nothing to keep in place
     panes = await tmux.all_panes()
@@ -387,6 +444,7 @@ async def _tick() -> None:
     owners = await tmux.bg_owners(panes)
     if owners:
         await asyncio.to_thread(_adopt, owners, panes, never)
+        await asyncio.to_thread(_unmark, owners, wanted)
     background, restore, seen = await asyncio.to_thread(_survey, panes, wanted, never)
     if panes:
         _usable = seen

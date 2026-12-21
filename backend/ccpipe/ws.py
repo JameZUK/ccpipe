@@ -20,6 +20,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any
 
+import starlette.websockets
 from fastapi import WebSocket, WebSocketDisconnect
 
 from . import attention, drafts, plan_usage, session_meta, tmux, tmux_ui, voice_ptt
@@ -240,68 +241,86 @@ def _current_build() -> str | None:
     return _build_cache[1]
 
 
-async def _build_tts_filter(tmux_session: str):
-    """Return a content filter that gates TTS to *this* claude conversation
-    and to records appended after the WS attach time.
+# How a client that has gone away shows up, depending on whether the closing
+# message was seen before or during a send (the second is a RuntimeError of
+# its own in newer Starlette).
+_GONE: tuple[type[BaseException], ...] = (
+    WebSocketDisconnect, getattr(starlette.websockets, "WebSocketDisconnected", WebSocketDisconnect))
 
-    Preferred matcher: claude's own sessionId (UUID) read from
-    ``~/.claude/sessions/<pid>.json``. This is the only way to fully
-    isolate two concurrent claude processes that happen to share a cwd
-    or sit in a parent/child dir relationship — without it, the TTS
-    fan-out cross-talks between sibling tmux sessions.
+TTS_SCOPE_EVERY_S = 5.0
 
-    Fallback matcher (older claude builds that don't write the session
-    file): the cwd-based filter, looser but better than silence.
-    """
-    sid = await tmux.claude_session_id(tmux_session)
-    cutoff_iso = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
 
-    if sid:
-        log.info("tts: scoping session %s to claude sessionId=%s after=%s",
-                 tmux_session, sid, cutoff_iso)
+class _TtsScope:
+    """Which replies this connection speaks: those of *its* session's Claude,
+    written after it attached.
 
-        def _accept_sid(record: dict) -> bool:
-            if record.get("sessionId") != sid:
+    Matched by Claude's own sessionId (UUID), read from
+    ``~/.claude/sessions/<pid>.json``. That is the only way to isolate two
+    Claudes that share a directory or sit in a parent/child one: without it
+    the fan-out cross-talks between sibling tmux sessions. The id is looked
+    up again every few seconds (``follow``), because it isn't fixed: a
+    session that was just resumed has no Claude yet when its terminal
+    attaches (134 times in three weeks), and ``/clear`` starts a new
+    conversation in the same process.
+
+    Until there is an id, by directory: looser, but better than silence."""
+
+    def __init__(self, tmux_session: str, cutoff_iso: str) -> None:
+        self.session = tmux_session
+        self.cutoff_iso = cutoff_iso
+        self.sid: str | None = None
+        self.expected: str | None = None
+
+    async def look(self) -> None:
+        sid = await tmux.claude_session_id(self.session)
+        if sid:
+            if sid != self.sid:
+                log.info("tts: scoping session %s to claude sessionId=%s after=%s",
+                         self.session, sid, self.cutoff_iso)
+            self.sid = sid
+        elif self.sid is None and self.expected is None:
+            cwd = await tmux.session_cwd(self.session)
+            if cwd:
+                self.expected = os.path.realpath(cwd)
+                log.info("tts: no claude sessionId for session %s yet; matching by cwd=%s until there is",
+                         self.session, self.expected)
+
+    async def follow(self) -> None:
+        while True:
+            await asyncio.sleep(TTS_SCOPE_EVERY_S)
+            try:
+                await self.look()
+            except Exception:
+                log.debug("tts scope of %s: look failed", self.session, exc_info=True)
+
+    def __call__(self, record: dict) -> bool:
+        if self.sid is not None:
+            if record.get("sessionId") != self.sid:
                 return False
-            ts = record.get("timestamp")
-            if isinstance(ts, str) and ts < cutoff_iso:
-                return False
-            return True
-
-        return _accept_sid
-
-    cwd = await tmux.session_cwd(tmux_session)
-    if not cwd:
-        log.info("tts: no sessionId/cwd for session %s; this WS will receive no audio",
-                 tmux_session)
-        return lambda _r: False
-
-    expected = os.path.realpath(cwd)
-    log.warning(
-        "tts: claude session metadata missing for tmux %s; falling back to "
-        "cwd=%s (audio can leak between concurrent claudes in this dir)",
-        tmux_session, expected,
-    )
-
-    def _accept_cwd(record: dict) -> bool:
-        record_cwd = record.get("cwd")
-        if not isinstance(record_cwd, str) or not record_cwd:
+        elif not self._in_directory(record):
             return False
-        record_real = os.path.realpath(record_cwd)
+        ts = record.get("timestamp")
+        return not (isinstance(ts, str) and ts < self.cutoff_iso)
+
+    def _in_directory(self, record: dict) -> bool:
+        record_cwd = record.get("cwd")
+        if self.expected is None or not isinstance(record_cwd, str) or not record_cwd:
+            return False
         # Claude Code's "cwd" field tracks the effective cwd (it changes
         # as the user `cd`s inside the session). Our reference is the OS
         # cwd of the claude process — the dir it was launched from. They
         # differ when the user navigates into a subdirectory of the
         # project. Accept any record whose cwd is the expected dir OR
         # any subdirectory of it — same project, same conversation.
-        if record_real != expected and not record_real.startswith(expected + os.sep):
-            return False
-        ts = record.get("timestamp")
-        if isinstance(ts, str) and ts < cutoff_iso:
-            return False
-        return True
+        real = os.path.realpath(record_cwd)
+        return real == self.expected or real.startswith(self.expected + os.sep)
 
-    return _accept_cwd
+
+async def _build_tts_filter(tmux_session: str) -> _TtsScope:
+    """The content filter for a connection that attaches now."""
+    scope = _TtsScope(tmux_session, datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"))
+    await scope.look()
+    return scope
 
 
 async def _release_ptt_after(
@@ -493,6 +512,7 @@ class _TerminalConnection:
         self.tile = tile or watch
         self.watch_size: tuple[int, int] | None = None
         self.watch_task: asyncio.Task[None] | None = None
+        self.scope_task: asyncio.Task[None] | None = None      # _TtsScope.follow
         # The page's build ("5478df8_2026-11-03T2120Z" → "5478df8").
         params = getattr(websocket, "query_params", None) or {}
         self.build = (params.get("build") or "").split("_")[0][:40]
@@ -635,6 +655,8 @@ class _TerminalConnection:
         self.hold_pty = True
         await self._start_pty(cols, rows)
         self.pty_task = asyncio.create_task(self._pty_lifecycle())
+        if not self.tile:                       # tiles don't speak
+            self.scope_task = asyncio.create_task(tts_filter.follow())
         if self.watch:
             self.watch_task = asyncio.create_task(self._follow_window_size())
         try:
@@ -658,7 +680,7 @@ class _TerminalConnection:
             for msg in leftover:
                 _handle_client_text(msg, self.pty_proc, self.session)
             await self._receive_loop()
-        except WebSocketDisconnect:
+        except _GONE:
             pass
         except Exception:
             log.exception("ws handler error")
@@ -893,6 +915,8 @@ class _TerminalConnection:
             await pump(self.pty_proc, self.forward_pty_to_ws)
         except asyncio.CancelledError:
             raise
+        except _GONE:
+            log.debug("client went away while output was being sent")
         except Exception:
             log.exception("pty pump failed")
         with contextlib.suppress(asyncio.CancelledError):
@@ -951,6 +975,8 @@ class _TerminalConnection:
         self._unregister()
         if self.watch_task is not None:
             self.watch_task.cancel()
+        if self.scope_task is not None:
+            self.scope_task.cancel()
         self.pty_task.cancel()
         # Await pump cancellation BEFORE tearing down the PTY so a pending
         # send_text/send_bytes doesn't race with the socket close.
@@ -1363,6 +1389,12 @@ class _TerminalConnection:
                 await self.ws.send_bytes(bytes([FRAME_PTY_OUTPUT]) + data)
                 counters.bytes_sent_ws += len(data)
                 counters.frames_forwarded += 1
+            except _GONE:
+                # A phone out of reach, a closed tab: everyday. The closing
+                # line for this connection has the counts.
+                counters.send_failures += 1
+                counters.bytes_lost += len(data)
+                raise
             except Exception as exc:
                 counters.send_failures += 1
                 counters.bytes_lost += len(data)

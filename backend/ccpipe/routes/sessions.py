@@ -127,7 +127,8 @@ class StoppedSessionInfo(BaseModel):
     shell: bool = False
     disk: int | None = None
     # Its project is in the archive, or on its way there or back
-    # (archive.py): {"state", "at", "bytes", "freed", "job": {...}}.
+    # (archive.py): {"path", "state", "at", "bytes", "freed", "job": {...}}.
+    # "path" is the archived folder: its own, or one that folder is in.
     archive: dict[str, Any] | None = None
     # Archiving is configured here; archive_blocked: why it can't be used
     # right now (the share isn't set up), with what to do.
@@ -290,6 +291,10 @@ async def create_session(body: CreateSessionBody) -> SessionInfo:
         try:
             resolved = Path(body.cwd).resolve(strict=True)
         except (OSError, RuntimeError):
+            root = archive.holder(body.cwd)
+            if root is not None and archive.is_archived(root):
+                raise HTTPException(status_code=409, detail=f"that folder is in {os.path.basename(root)}, which is "
+                                    "archived: restore it first (Settings → Sessions)")
             raise HTTPException(status_code=400, detail="cwd does not exist")
         if not resolved.is_dir():
             raise HTTPException(status_code=400, detail="cwd is not a directory")
@@ -305,9 +310,12 @@ async def create_session(body: CreateSessionBody) -> SessionInfo:
             raise HTTPException(status_code=409, detail="that folder is archived: open its session, "
                                 "or restore it first (Settings → Sessions)")
         try:
-            archive.release_for_use(cwd)
+            ready = archive.open_for_use(cwd)
         except archive.ArchiveError as exc:
             raise HTTPException(status_code=409, detail=str(exc))
+        if not ready:
+            raise HTTPException(status_code=409, detail="that folder is on its way back from the archive: "
+                                "try again when it is there")
 
     if body.resumeSessionId:
         if not _UUID_RE.match(body.resumeSessionId):
@@ -421,7 +429,7 @@ async def remembered_sessions() -> list[StoppedSessionInfo]:
             opened=m.get("opened", 0), stopped=m.get("stopped", 0),
             stop_reason=m.get("stop_reason", "gone"), cwd=cwd,
             conversation=bool(m.get("claude")), shell=bool(m.get("shell")),
-            disk=sysstats.project_size(cwd), archive=archive.info(cwd),
+            disk=sysstats.project_size(cwd), archive=archive.session_info(cwd),
             can_archive=where is not None, archive_blocked=not_ready))
     out.sort(key=lambda i: max(i.opened, i.stopped, i.created), reverse=True)
     return out

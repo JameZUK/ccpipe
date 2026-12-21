@@ -136,7 +136,7 @@ def test_a_change_during_archiving_aborts_and_keeps_everything(world, monkeypatc
         _archive(proj)
     assert "changed while" in str(e.value)
     assert (proj / "src" / "new.txt").exists() and conv.exists() and not archive.is_archived(proj)
-    assert os.listdir(archive.remote_dir(str(proj))) == []            # no half archive left
+    assert not archive.remote_dir(str(proj)).exists()                 # no half archive left
 
 
 def test_a_file_edited_between_pack_and_compare_is_caught(world, monkeypatch):
@@ -327,12 +327,13 @@ def test_in_use_names_the_running_session(world, monkeypatch):
     monkeypatch.setattr(tmux, "list_sessions_checked", sessions)
     monkeypatch.setattr(session_meta, "load", lambda: {"demo": {"cwd": str(proj / "src")},
                                                         "old": {"cwd": str(proj), "stopped": 1}})
-    monkeypatch.setattr(archive, "_snap", archive._Snapshot([], [], [], time.monotonic() + 3600))
+    really_look = archive._look_around
+    monkeypatch.setattr(archive, "_look_around", lambda: archive._Snapshot([], [], [], 0.0))
     why = asyncio.run(archive.in_use(str(proj)))
     assert why.text == "Session demo is running inside it." and why.detail == "In src/." and why.fix
     monkeypatch.setattr(session_meta, "load", lambda: {"old": {"cwd": str(proj), "stopped": 1}})
     assert asyncio.run(archive.in_use(str(proj))) is None
-    monkeypatch.setattr(archive, "_snap", None)
+    monkeypatch.setattr(archive, "_look_around", really_look)
     monkeypatch.setattr(archive.shutil, "which", lambda name: None if name == "docker" else "/usr/bin/" + name)
     import subprocess
     child = subprocess.Popen(["sleep", "30"], cwd=proj / "src")
@@ -371,7 +372,9 @@ def estate(world, monkeypatch):
     monkeypatch.setattr(tmux, "list_sessions_checked", sessions)
     monkeypatch.setattr(session_meta, "load", lambda: meta)
     monkeypatch.setattr(sticky, "load", lambda: {})
-    monkeypatch.setattr(archive, "_snap", archive._Snapshot([], [], [], time.monotonic() + 3600))
+    snap = archive._Snapshot([], [], [], 0.0)                 # nothing runs; tests add to it
+    monkeypatch.setattr(archive, "_snap", snap)
+    monkeypatch.setattr(archive, "_look_around", lambda: snap)
     monkeypatch.setattr(archive, "_one_at_a_time", None)
     monkeypatch.setattr(archive, "_checks", {})
     monkeypatch.setattr(archive, "_survey_task", None)
@@ -472,7 +475,7 @@ def test_every_reason_is_given_at_once_before_any_job(estate):
     (proj / "locked.txt").write_text("x")
     os.chmod(proj / "locked.txt", 0o000)
     os.mkfifo(proj / "pipe")
-    archive._snap.containers.append(("busy-app", "running", [str(proj / "src")]))
+    archive._snap.containers.append(("busy-app", "running", [(str(proj / "src"), True)]))
     with pytest.raises(archive.ArchiveError) as e:
         asyncio.run(archive.start_archive(str(proj)))
     os.chmod(proj / "locked.txt", 0o644)
@@ -488,7 +491,7 @@ def test_a_cost_is_not_a_refusal_but_needs_a_yes(estate):
     thing to know. By hand it needs the user's yes; the nightly pass
     leaves such a project alone."""
     proj, root, cfg, _, _ = estate
-    archive._snap.containers.append(("old-app", "exited", [str(proj / "src")]))
+    archive._snap.containers.append(("old-app", "exited", [(str(proj / "src"), True)]))
     pre = asyncio.run(archive.preflight(str(proj)))
     assert pre["can"] and pre["blockers"] == [] and pre["files"] > 0 and pre["conversations"]["count"] == 1
     assert [n["code"] for n in pre["notes"]] == ["container"]
@@ -578,15 +581,11 @@ def test_a_session_opening_stops_an_archive_that_is_still_copying(estate):
 
     async def go():
         job = await archive.start_archive(str(proj))
-        archive.release_for_use(str(proj))                            # cancels: nothing removed yet
+        assert archive.open_for_use(str(proj)) is True                # cancels: nothing removed yet
         while job.active:
             await asyncio.sleep(0.2)
         assert job.error == "cancelled" and (proj / "README.md").exists() and not archive.is_archived(proj)
-        assert os.listdir(archive.remote_dir(str(proj))) == [] if archive.remote_dir(str(proj)).exists() else True
-        job.finished, job.phase = None, "removing"                    # past the point of no return
-        with pytest.raises(archive.ArchiveError):
-            archive.release_for_use(str(proj))
-        job.finished = time.time()
+        assert not archive.remote_dir(str(proj)).exists()
 
     asyncio.run(go())
 

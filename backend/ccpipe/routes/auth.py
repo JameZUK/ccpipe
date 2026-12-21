@@ -73,6 +73,10 @@ from ..auth import (
 log = logging.getLogger(__name__)
 router = APIRouter()
 
+# A wrong password, code or passkey is answered this much later: guessing
+# through one connection is slow, on top of the per-client limit.
+FAIL_DELAY_S = 1.0
+
 
 @router.get("/api/auth/status", response_model=AuthStatus)
 async def auth_status(request: Request) -> AuthStatus:
@@ -195,7 +199,7 @@ async def _enforce_throttle(request: Request, endpoint: str) -> None:
                      client_ip, endpoint,
                      _LOGIN_BUCKET_MAX, int(_LOGIN_BUCKET_WINDOW_S),
                      _GLOBAL_LOGIN_MAX, int(_GLOBAL_LOGIN_WINDOW_S))
-        await asyncio.sleep(1.0)
+        await asyncio.sleep(FAIL_DELAY_S)
         raise HTTPException(status_code=429,
                             detail="too many attempts; try again in a minute",
                             headers={"Retry-After": str(int(_LOGIN_BUCKET_WINDOW_S))})
@@ -263,7 +267,7 @@ async def auth_login(request: Request) -> AuthStatus:
         if body.code is not None:
             body.code.encode("utf-8")
     except (ValueError, TypeError, UnicodeError, ValidationError):
-        await asyncio.sleep(1.0)
+        await asyncio.sleep(FAIL_DELAY_S)
         raise HTTPException(status_code=400, detail="invalid request")
 
     # Verify every factor given. Any one failing fails the whole login
@@ -315,7 +319,7 @@ async def auth_login(request: Request) -> AuthStatus:
         request.session[PENDING_KEY] = passkeys.hold(verified, key_id)
         return AuthStatus(required=True, authenticated=False,
                           need=signin_needs(verified, cred))
-    await asyncio.sleep(1.0)
+    await asyncio.sleep(FAIL_DELAY_S)
     raise HTTPException(status_code=401, detail="invalid credentials")
 
 
@@ -384,12 +388,12 @@ async def _reverify(request: Request, body: Reauth, endpoint: str) -> None:
     await _enforce_throttle(request, endpoint)
     cred = get_credential()
     if not await verify_credential_async(cred.username, body.currentPassword):
-        await asyncio.sleep(1.0)
+        await asyncio.sleep(FAIL_DELAY_S)
         raise HTTPException(status_code=401, detail="current password is wrong")
     if cred.totp_secret:
         code = (body.code or "").strip()
         if not (code and totp_verify(code)):
-            await asyncio.sleep(1.0)
+            await asyncio.sleep(FAIL_DELAY_S)
             raise HTTPException(status_code=401, detail="invalid code")
 
 
@@ -504,7 +508,7 @@ async def totp_enroll(body: TotpEnrollBody, request: Request) -> dict[str, str]:
     await _enforce_throttle(request, "totp_enroll")
     cred = get_credential()
     if not await verify_credential_async(cred.username, body.currentPassword):
-        await asyncio.sleep(1.0)
+        await asyncio.sleep(FAIL_DELAY_S)
         raise HTTPException(status_code=401, detail="current password is wrong")
     secret = totp_generate_secret()
     uri = totp_provisioning_uri(secret, cred.username)
@@ -541,7 +545,7 @@ async def totp_confirm_endpoint(body: TotpConfirmBody, request: Request) -> dict
     await _enforce_throttle(request, "totp_confirm")
     cred = get_credential()
     if not await verify_credential_async(cred.username, body.currentPassword):
-        await asyncio.sleep(1.0)
+        await asyncio.sleep(FAIL_DELAY_S)
         raise HTTPException(status_code=401, detail="current password is wrong")
     secret = (body.secret or "").strip()
     code = (body.code or "").strip()
@@ -554,7 +558,7 @@ async def totp_confirm_endpoint(body: TotpConfirmBody, request: Request) -> dict
     except Exception:
         raise HTTPException(status_code=400, detail="invalid secret")
     if not ok:
-        await asyncio.sleep(1.0)
+        await asyncio.sleep(FAIL_DELAY_S)
         raise HTTPException(status_code=401, detail="code did not verify")
     saved, msg = set_totp_secret(secret)
     if not saved:
@@ -578,10 +582,10 @@ async def totp_disable_endpoint(body: TotpDisableBody, request: Request) -> dict
         return {"enrolled": False}
     await _enforce_throttle(request, "totp_disable")
     if not await verify_credential_async(cred.username, body.currentPassword):
-        await asyncio.sleep(1.0)
+        await asyncio.sleep(FAIL_DELAY_S)
         raise HTTPException(status_code=401, detail="current password is wrong")
     if not totp_verify(body.code):
-        await asyncio.sleep(1.0)
+        await asyncio.sleep(FAIL_DELAY_S)
         raise HTTPException(status_code=401, detail="invalid code")
     saved, msg = set_totp_secret(None)
     if not saved:
@@ -620,7 +624,7 @@ async def auth_change_credentials(body: ChangeCredentialBody,
     if cred.totp_secret:
         code = (body.code or "").strip()
         if not (code and totp_verify(code)):
-            await asyncio.sleep(1.0)
+            await asyncio.sleep(FAIL_DELAY_S)
             raise HTTPException(status_code=401, detail="invalid TOTP code")
 
     # H3: argon2 verify+hash off the event loop.

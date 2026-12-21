@@ -121,8 +121,10 @@ need tmux
 # user gets a clear message rather than 5 minutes of confusing output.
 python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3,11) else 1)' \
   || { warn "ccpipe needs Python ≥ 3.11; got $(python3 --version 2>&1)"; exit 1; }
-node -e 'process.exit(process.versions.node.split(".")[0] >= 20 ? 0 : 1)' \
-  || { warn "ccpipe needs Node ≥ 20; got $(node --version)"; exit 1; }
+# What Vite 8 (the frontend's build) runs on; `npm ci --silent` below would
+# hide its own warning about it.
+node -e 'const [a, b] = process.versions.node.split(".").map(Number); process.exit((a === 20 && b >= 19) || (a === 22 && b >= 12) || a > 22 ? 0 : 1)' \
+  || { warn "ccpipe needs Node 20.19+ or 22.12+; got $(node --version)"; exit 1; }
 
 # Pick the service supervisor for this platform. Other OSes are
 # unsupported by the service-install step but the backend may still

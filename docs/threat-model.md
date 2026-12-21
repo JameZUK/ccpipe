@@ -145,13 +145,16 @@ so, beyond the usual auth and CSRF dependencies:
   jail; the home directory, ccpipe's and Claude's own state, and the
   archive directory itself are refused outright (`archive.forbidden`).
 - **Where to** never comes from the request: only `CCPIPE_ARCHIVE_DIR`.
-- **Nothing is removed until the copy is proven** (unpacked and compared
-  with the tree, hashed, the tree re-scanned). A failure at any point
-  leaves the folder as it was.
+- **Nothing is removed until the copy is proven** (read back from the
+  archive disk, unpacked and compared with the tree, hashed, the tree
+  re-scanned, and one more look for anything using it). A failure at any
+  point before that leaves the folder as it was.
 - **The manifest is not trusted for where the archive is.** It sits in
-  the project folder, which any process of the user can write, so a
-  restore looks in the place derived from `CCPIPE_ARCHIVE_DIR` and the
-  folder's path, and checks the recorded hash. tar unpacks without
+  the project folder, which any process of the user can write (and any
+  cloned repository can contain). It may name a place, but only one
+  directly inside this host's part of `CCPIPE_ARCHIVE_DIR`; what is there
+  has to match the recorded hash before it is unpacked, and before it is
+  marked as a spare that may be cleaned up later. tar unpacks without
   absolute names, into a temporary folder inside the project.
 - **The archive is not encrypted.** Whoever can read the archive
   directory can read the projects in it, including any secrets they
@@ -250,3 +253,17 @@ Design points from that review, beyond the above:
   everywhere" forgets every push device, so a lost one stops receiving
   Claude's questions. Each device turns push back on after signing in.
 
+## Review of 2026-12-21
+
+Design points from that review, for whoever changes these parts:
+
+- **Deciding and acting are two moments.** Anything that ends or removes
+  something looks at the facts again right before it does: the archive's
+  last look (sessions, processes, containers), an update restart (open
+  terminals, running processes). A cached answer is for lists.
+- **"Couldn't look" is not "nothing there".** `claude_update.survey`
+  returns None for the first; what was known then stands.
+- **A read-back that comes from the page cache proves nothing.** Drop it
+  first (`archive._pack`).
+- **Tests run against their own home and tmux server**
+  (`tests/conftest.py`). Starting the app in a test starts every loop.

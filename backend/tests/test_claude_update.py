@@ -123,6 +123,9 @@ def world(ready, monkeypatch):
     async def panes():
         return {n: [1] for n in procs}
 
+    async def roots():
+        return {n: [10 * i + 10] for i, n in enumerate(procs)}
+
     async def do_restart(name):
         restarted.append(name)
 
@@ -132,6 +135,8 @@ def world(ready, monkeypatch):
     monkeypatch.setattr(tmux, "list_sessions_checked", sessions)
     monkeypatch.setattr(tmux, "claude_procs", claude_procs)
     monkeypatch.setattr(tmux, "all_panes", panes)
+    monkeypatch.setattr(tmux, "session_roots", roots)
+    monkeypatch.setattr(claude_update.proctree, "snapshot", lambda: claude_update.proctree.Table({}))
     monkeypatch.setattr(lifecycle, "status", lambda: {n: ready["life"] for n in procs})
     monkeypatch.setattr(lifecycle, "restart_for_update", do_restart)
     monkeypatch.setattr(claude_update.session_meta, "load", lambda: {n: ready["meta"] for n in procs})
