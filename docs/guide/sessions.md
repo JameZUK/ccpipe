@@ -63,7 +63,10 @@ prints nothing for minutes still counts as working.
 
 A pane that only shows a Claude background session (`claude attach
 <job>`) counts as that session: its status, CPU, memory, history and
-idle time are the background Claude's, not the viewer's.
+idle time are the background Claude's, not the viewer's. It stays that
+way when you go to Claude's agent list (the left arrow) and open an agent
+from there: the session keeps the one it was opened on, and one that is
+only on screen counts towards its status but is never stopped with it.
 
 Stopping such a session (by hand, or when it has sat idle) also stops
 the background Claude, with Claude's own `claude stop <job>`; closing

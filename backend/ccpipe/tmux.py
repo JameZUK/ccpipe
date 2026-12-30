@@ -240,7 +240,8 @@ async def claude_pid(name: str) -> int | None:
     pid = await _find_claude_descendant(pp) or pp
     # `claude attach <job>` is only a viewer: the Claude doing the work is
     # the background session it shows (see "Claude background sessions").
-    return await asyncio.to_thread(_behind_attach, pid) or pid
+    title = await _tmux_out("display-message", "-t", pane_target(name), "-p", "#{pane_title}")
+    return await asyncio.to_thread(_behind_viewer, pid, (title or "").strip("\n")) or pid
 
 
 async def session_cwd(name: str) -> str | None:
@@ -719,10 +720,19 @@ async def claude_states() -> dict[str, tuple[str, int]]:
 # conversation. The pane's session owns the background Claude its viewer
 # is attached to: for status, the busy check, CPU / memory and the
 # conversation id.
+#
+# The same viewer turns into `claude agents` (the agent list, reached with
+# the left arrow) by re-executing itself, and stays that when an agent is
+# opened from the list again. Seen 2026-12-30 (2.1.354): a session read as
+# idle while its Claude was busy on its screen. Then two things say which
+# agent it is about: CLAUDE_AGENTS_SELECT in its environment, the job it
+# came from (the session's own); and the pane's title, "✳ <name>", the one
+# on screen now, which may be another that is only being looked at.
 
 _JOB_RE = re.compile(r"^[0-9a-f]{4,36}$")
 _BG_TTL_S = 10.0
-_bg_cache: tuple[float, dict[int, str]] | None = None
+# when, background Claude pid → session, and those that are only on screen there
+_bg_cache: tuple[float, dict[int, str], set[int]] | None = None
 
 
 @dataclass(frozen=True)
@@ -789,48 +799,113 @@ def _job_pid(what: str, bgs: list[BgClaude]) -> int | None:
     return hits.pop() if len(hits) == 1 else None
 
 
-def _behind_attach(pid: int) -> int | None:
+def is_agents_view(argv: list[str]) -> bool:
+    """A `claude agents` command line (or `node …/cli.js agents`)."""
+    return any(len(argv) > at and argv[at] == "agents"
+               and (_is_claude_argv([argv[at - 1]]) or (at == 2 and "claude" in argv[1])) for at in (1, 2))
+
+
+def _read_env(pid: int, name: str) -> str:
+    try:
+        with open(f"/proc/{pid}/environ", "rb") as f:
+            for item in f.read().split(b"\0"):
+                key, _, value = item.partition(b"=")
+                if key == name.encode():
+                    return value.decode("utf-8", "replace")
+    except OSError:
+        pass
+    return ""
+
+
+def _titled(title: str, bgs: list[BgClaude]) -> int | None:
+    """The background Claude a pane title names ("✳ fix-the-parser", with
+    a spinner glyph in front while it works), if exactly one has the name."""
+    name = title[2:] if len(title) > 2 and title[1] == " " and not title[0].isalnum() else title
+    hits = [b.pid for b in bgs if b.name and b.name == name.strip()]
+    return hits[0] if len(hits) == 1 else None
+
+
+def _viewed(pid: int, argv: list[str], title: str, bgs: list[BgClaude]) -> tuple[int | None, int | None]:
+    """(the background Claude this viewer belongs to, another one it has on
+    screen). Both None when *pid* is no viewer."""
+    what = attach_job(argv)
+    if what:
+        return _job_pid(what, bgs), None
+    if not is_agents_view(argv):
+        return None, None
+    own = _read_env(pid, "CLAUDE_AGENTS_SELECT")
+    home = _job_pid(own, bgs) if _JOB_RE.match(own) else None
+    shown = _titled(title, bgs)
+    return home, shown if shown != home else None
+
+
+def _behind_viewer(pid: int, title: str = "") -> int | None:
     """The background Claude that process *pid* is a viewer of, if it is one."""
     try:
-        what = attach_job(_read_argv(pid))
+        argv = _read_argv(pid)
     except OSError:
         return None
-    return _job_pid(what, _read_bg()) if what else None
+    if attach_job(argv) is None and not is_agents_view(argv):
+        return None
+    home, shown = _viewed(pid, argv, title, _read_bg())
+    return home or shown
 
 
-def _attached_under(root: int, jobs: list[BgClaude]) -> list[int]:
-    """Background Claudes that a viewer under pane process *root* shows."""
-    found: list[int] = []
+def _attached_under(root: int, jobs: list[BgClaude], title: str = "") -> tuple[list[int], list[int]]:
+    """Background Claudes that a viewer under pane process *root* belongs
+    to, and those it only has on screen."""
+    own: list[int] = []
+    shown: list[int] = []
     stack, seen = [root], 0
     while stack and seen < 256:
         pid = stack.pop()
         seen += 1
         try:
             argv = _read_argv(pid)
-            job = attach_job(argv)
-            if job:
-                hit = _job_pid(job, jobs)
-                if hit is not None:
-                    found.append(hit)
+            if attach_job(argv) or is_agents_view(argv):
+                home, other = _viewed(pid, argv, title, jobs)
+                own.extend([home] if home else [])
+                shown.extend([other] if other else [])
                 continue
             if _is_claude_argv(argv[:2]):
                 continue                # an ordinary Claude: its tree isn't ours to walk
             stack.extend(_read_children(pid))
         except OSError:
             continue
-    return found
+    return own, shown
 
 
-def _find_bg_owners(panes: dict[str, list[int]]) -> dict[int, str]:
+def _find_bg_owners(panes: dict[str, list[int]],
+                    titles: dict[int, str] | None = None) -> tuple[dict[int, str], set[int]]:
+    """(background Claude → its session, the ones only on screen there).
+    A session that a job belongs to comes before one that shows it."""
     jobs = _read_bg()
-    if not jobs:
-        return {}
     owners: dict[int, str] = {}
+    looked_at: list[tuple[int, str]] = []
+    if not jobs:
+        return owners, set()
     for name, roots in panes.items():
         for root in roots:
-            for pid in _attached_under(root, jobs):
+            own, shown = _attached_under(root, jobs, (titles or {}).get(root, ""))
+            for pid in own:
                 owners.setdefault(pid, name)
-    return owners
+            looked_at += [(pid, name) for pid in shown]
+    only_shown: set[int] = set()
+    for pid, name in looked_at:
+        if pid not in owners:
+            owners[pid] = name
+            only_shown.add(pid)
+    return owners, only_shown
+
+
+async def _pane_titles() -> dict[int, str]:
+    out = await _tmux_out("list-panes", "-a", "-F", f"#{{pane_pid}}{_FIELD_SEP}#{{pane_title}}")
+    titles: dict[int, str] = {}
+    for line in (out or "").splitlines():
+        pid, _, title = line.partition(_FIELD_SEP)
+        if pid.isdigit():
+            titles[int(pid)] = title
+    return titles
 
 
 async def bg_owners(panes: dict[str, list[int]] | None = None) -> dict[int, str]:
@@ -842,19 +917,21 @@ async def bg_owners(panes: dict[str, list[int]] | None = None) -> dict[int, str]
         return _bg_cache[1]
     if panes is None:
         panes = await all_panes()
-    owners = await asyncio.to_thread(_find_bg_owners, panes)
-    _bg_cache = (now, owners)
+    owners, only_shown = await asyncio.to_thread(_find_bg_owners, panes, await _pane_titles())
+    _bg_cache = (now, owners, only_shown)
     return owners
 
 
 async def attached_jobs(name: str) -> list[str]:
-    """Job ids of the background Claudes session *name* is attached to,
-    read afresh (this decides what a stop has to stop)."""
+    """Job ids of the background Claudes that belong to session *name*,
+    read afresh. This decides what a stop has to stop and what is resumed
+    later, so not one that is only being looked at from its agent list."""
     global _bg_cache
     _bg_cache = None
     owners = await bg_owners()
+    only_shown = _bg_cache[2] if _bg_cache is not None else set()
     bgs = await asyncio.to_thread(_read_bg)
-    return [b.job for b in bgs if owners.get(b.pid) == name]
+    return [b.job for b in bgs if owners.get(b.pid) == name and b.pid not in only_shown]
 
 
 async def stop_job(job: str) -> bool:

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import time
 
 import pytest
 
@@ -59,9 +60,9 @@ def bg(tmp_path, monkeypatch):
 def test_the_attached_session_owns_the_background_claude(bg):
     me, _ = bg
     # Session "other" has an ordinary Claude; what runs under it isn't a viewer of ours.
-    assert tmux._find_bg_owners({"work": [100], "other": [200]}) == {me: "work"}
-    assert tmux._behind_attach(101) == me
-    assert tmux._behind_attach(100) is None
+    assert tmux._find_bg_owners({"work": [100], "other": [200]}) == ({me: "work"}, set())
+    assert tmux._behind_viewer(101) == me
+    assert tmux._behind_viewer(100) is None
 
 
 def test_status_of_a_background_claude_goes_to_its_session(bg):
@@ -93,13 +94,13 @@ def test_a_stale_or_ambiguous_job_is_nobodys(bg):
     data = json.loads((d / f"{me}.json").read_text())
     data["procStart"] = "1"                                  # a reused pid
     (d / f"{me}.json").write_text(json.dumps(data))
-    assert tmux._find_bg_owners({"work": [100]}) == {}
+    assert tmux._find_bg_owners({"work": [100]}) == ({}, set())
 
 
 def test_attach_by_name_finds_the_same_claude(bg, monkeypatch):
     me, _ = bg
     monkeypatch.setattr(tmux, "_read_argv", lambda pid: ["claude", "attach", "handshake"])
-    assert tmux._behind_attach(101) == me
+    assert tmux._behind_viewer(101) == me
 
 
 # ── stopping and resuming such a session (lifecycle.py) ─────────────────
@@ -156,3 +157,84 @@ def test_the_job_is_remembered_until_an_ordinary_claude_is_seen(tmp_path, monkey
     assert session_meta.load()["work"]["job"] == "ab12cd34"
     session_meta.note_details("work", "/p/x", "cd12cd34-0000-4000-8000-000000000000", True)
     assert "job" not in session_meta.load()["work"]
+
+
+# ── the viewer as an agent list (`claude agents`) ───────────────────────
+
+@pytest.mark.parametrize("argv, yes", [
+    (["/opt/claude-code/bin/claude", "agents"], True), (["claude", "agents", "--cwd", "/x"], True),
+    (["node", "/usr/lib/claude-code/cli.js", "agents"], True), (["claude"], False), (["vim", "agents"], False),
+    (["claude", "--resume", "agents"], False), (["claude", "attach", "agents"], False), ([], False)])
+def test_is_agents_view(argv, yes):
+    assert tmux.is_agents_view(argv) is yes
+
+
+@pytest.fixture
+def listing(monkeypatch):
+    """Two background Claudes; session "work" (pane 100) is an agent list
+    that came from the first, "hand" (200) one that was typed by hand."""
+    B = tmux.BgClaude
+    env = {101: "ab12cd34", 201: ""}
+    monkeypatch.setattr(tmux, "_bg_cache", None)
+    monkeypatch.setattr(tmux, "_read_bg", lambda: [B(1, "ab12cd34", "s1", "fix-the-parser"),
+                                                   B(2, "ab99cd34", "s2", "write-the-docs")])
+    argvs = {100: ["bash"], 101: ["claude", "agents"], 200: ["bash"], 201: ["claude", "agents"]}
+    monkeypatch.setattr(tmux, "_read_argv", lambda pid: argvs[pid])
+    monkeypatch.setattr(tmux, "_read_children", lambda pid: {100: [101], 200: [201]}.get(pid, []))
+    monkeypatch.setattr(tmux, "_read_env", lambda pid, name: env[pid])
+    titles = {100: "✳ fix-the-parser", 200: "Claude agents"}
+
+    async def panes():
+        return {"work": [100], "hand": [200]}
+
+    async def pane_titles():
+        return titles
+
+    monkeypatch.setattr(tmux, "all_panes", panes)
+    monkeypatch.setattr(tmux, "_pane_titles", pane_titles)
+    return titles
+
+
+def _owners(fresh=True):
+    if fresh:
+        tmux._bg_cache = None
+    return asyncio.run(tmux.bg_owners())
+
+
+def test_an_agent_list_keeps_the_job_it_came_from(listing):
+    assert _owners() == {1: "work"} and tmux._behind_viewer(101, listing[100]) == 1
+    listing[100] = "Claude agents"                             # back at the list itself
+    assert _owners() == {1: "work"} and tmux._behind_viewer(101, listing[100]) == 1
+
+
+def test_an_agent_opened_from_the_list_counts_but_is_not_the_sessions_to_stop(listing):
+    listing[100] = "⠐ write-the-docs"
+    assert _owners() == {1: "work", 2: "work"}
+    assert asyncio.run(tmux.attached_jobs("work")) == ["ab12cd34"]
+    assert tmux._behind_viewer(101, listing[100]) == 1         # what is recorded stays the session's own
+    # The one it belongs to comes first, whoever is looking at it.
+    listing[100], listing[200] = "✳ fix-the-parser", "✳ fix-the-parser"
+    assert _owners() == {1: "work"} and asyncio.run(tmux.attached_jobs("hand")) == []
+
+
+def test_an_agent_list_typed_by_hand_shows_what_is_on_screen(listing):
+    listing[200] = "✳ write-the-docs"
+    assert _owners() == {1: "work", 2: "hand"} and tmux._behind_viewer(201, listing[200]) == 2
+    assert asyncio.run(tmux.attached_jobs("hand")) == []       # nothing of its own to stop
+    listing[200] = "write"
+    assert _owners() == {1: "work"} and tmux._behind_viewer(201, "write") is None
+
+
+def test_the_environment_of_a_process_is_read(monkeypatch):
+    import subprocess
+    p = subprocess.Popen(["sleep", "20"], env={"CLAUDE_AGENTS_SELECT": "ab12cd34"})
+    try:
+        for _ in range(100):                                   # (its own, once it has started)
+            if tmux._read_env(p.pid, "CLAUDE_AGENTS_SELECT"):
+                break
+            time.sleep(0.02)
+        assert tmux._read_env(p.pid, "CLAUDE_AGENTS_SELECT") == "ab12cd34" and tmux._read_env(p.pid, "CLAUDE") == ""
+    finally:
+        p.kill()
+        p.wait()
+    assert tmux._read_env(2**22 + 1, "X") == ""
