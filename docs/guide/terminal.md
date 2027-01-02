@@ -5,6 +5,7 @@
 - [The prompt box](#the-prompt-box)
 - [Copying and links](#copying-and-links)
 - [Phones and tablets](#phones-and-tablets)
+- [Wide tables and code blocks](#wide-tables-and-code-blocks)
 - [Staying connected](#staying-connected)
 - [Updates without a reload](#updates-without-a-reload)
 
@@ -63,6 +64,31 @@ Installed to the home screen, ccpipe runs full screen.
 - **Display.** The terminal font is chosen per device. If letters come
   out garbled on one device, switch its WebGL renderer off there alone
   (Settings → Display).
+
+## Wide tables and code blocks
+
+If a table on a phone is cut off, with a **…** at the end of every row,
+that's Claude Code, not the terminal's width. Since version 2.1.354 its
+fullscreen mode (`"tui": "fullscreen"`) draws wide tables and code blocks
+wider than the screen, to be scrolled sideways with a mouse. ccpipe
+doesn't pass sideways scrolling on, so the rest can't be reached.
+
+To have Claude fit them to the screen instead, add this to the `env`
+block of `~/.claude/settings.json` on the ccpipe host:
+
+```json
+{
+  "env": {
+    "CLAUDE_CODE_HORIZONTAL_SCROLL": "0"
+  }
+}
+```
+
+- It applies to every project, and sessions that are already running pick
+  it up within a few seconds.
+- A table that fits is still drawn as a table. One that is too wide
+  becomes a list, one `Column: value` line per cell. Long code lines wrap.
+- Without the setting, turning the phone sideways is often enough.
 
 ## Staying connected
 

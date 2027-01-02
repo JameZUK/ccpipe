@@ -7,7 +7,7 @@
 | Guide | What's in it |
 |---|---|
 | [Sessions](guide/sessions.md) | The session list, stopped sessions and resuming, starting a session, tiles, tmux controls |
-| [Using a session](guide/terminal.md) | The prompt box, drafts and saved prompts, copying, phones and tablets, reconnecting, updates |
+| [Using a session](guide/terminal.md) | The prompt box, drafts and saved prompts, copying, phones and tablets, wide tables, reconnecting, updates |
 | [Files, documents and history](guide/files.md) | The file browser and transfers, the file viewer and editor, rendered Markdown, the conversation history |
 | [When Claude needs you](guide/notifications.md) | Questions, permission prompts and finished turns in every session: the session list, the bell, chimes and push notifications |
 | [Voice](guide/voice.md) | Dictation, spoken replies, questions and permission prompts read aloud |

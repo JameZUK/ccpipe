@@ -268,6 +268,32 @@ Order of likelihood:
    order — no loss, but a perceptible "catch-up flicker". Not a code
    bug; document for users if it's a recurring complaint.
 
+## Rows cut off with "…" — a width bug or Claude?
+
+Compare the width at each layer before suspecting a resize:
+
+```bash
+tmux list-panes -t =<session>: -F '#{pane_width}x#{pane_height} #{pane_tty}'
+stty size < /dev/pts/<n>        # the pty Claude itself draws on
+tmux capture-pane -p -t =<session>:
+```
+
+For a pane attached to a Claude background session, check the background
+Claude's own pty too (`readlink /proc/<pid>/fd/0`); the pane only holds
+its viewer.
+
+If they all agree, the normal text wraps at that width, and only tables
+or code blocks end in "…", nothing is wrong with the size: it's Claude
+Code's sideways scrolling (2.1.354 and later, fullscreen mode only). It
+lays the table out wider than the pane, crops it, and scrolls it on a
+sideways mouse wheel (SGR buttons 66 and 67). ccpipe's touch handler
+(`frontend/src/terminal.ts`, `sgrWheel`) only sends 64 and 65, up and
+down. `CLAUDE_CODE_HORIZONTAL_SCROLL=0` turns it off; see
+[Using a session → Wide tables and code blocks](guide/terminal.md#wide-tables-and-code-blocks).
+
+It doesn't show up in a test Claude with default settings: set
+`"tui": "fullscreen"` to reproduce it (measured on 2.1.358, 2027-01-02).
+
 ## "It looks crashed" — is it the server or the client?
 
 When the app looks dead (frozen terminal, stuck on "reconnecting"), check
