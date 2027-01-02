@@ -20,7 +20,7 @@ import { CURSOR_COLORS } from "./terminal-cursor";
 import { TERMINAL_FONTS } from "./terminal-fonts";
 import { onUpdateChange, pendingUpdate } from "./update";
 import { silence } from "./silence";
-import { buildArchiveSection, buildSessionsSection, buildStatsSection } from "./settings-sessions";
+import { buildArchiveSection, buildScratchSection, buildSessionsSection, buildStatsSection } from "./settings-sessions";
 import { buildNotifySection } from "./settings-notify";
 import { deviceClass, isIPad, isMobileLayout, isStandalone, safeAreaInsets, titlebarArea } from "./mobile";
 import {
@@ -163,7 +163,7 @@ export function openSettings(opts: SettingsOpts): void {
   const sessionsPanel = document.createElement("div");
   sessionsPanel.className = "modal__panel";
   sessionsPanel.dataset.tab = "sessions";
-  sessionsPanel.append(buildSessionsSection(), buildArchiveSection());
+  sessionsPanel.append(buildSessionsSection(), buildArchiveSection(), buildScratchSection());
 
   const notifyPanel = document.createElement("div");
   notifyPanel.className = "modal__panel";

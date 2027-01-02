@@ -8,6 +8,11 @@ Settings (config.SessionsConfig, Settings → Sessions):
   idle_stop_sticky_min / _other_min   stop after this long completely idle
                                       (0 = never)
 
+A session marked "keep awake" (session_meta "awake") is outside all of
+that: never stopped for being idle, never restarted by itself for an
+update (claude_update.py), never archived by the nightly pass, and started
+at boot on top of the counts above, unless you had stopped it yourself.
+
 "Completely idle" is deliberately hard to reach. A session is BUSY — and
 its idle clock restarts — whenever any of these holds (busy_reason):
   1. a terminal or tile is attached;
@@ -50,7 +55,7 @@ from pathlib import Path
 from typing import Any, NamedTuple
 
 from . import config as app_config
-from . import attention, plan_usage, proctree, session_meta, sticky, tmux
+from . import attention, harness, proctree, session_meta, sticky, tmux
 from .paths import claude_project_dir
 
 log = logging.getLogger(__name__)
@@ -132,6 +137,16 @@ def running_in(roots: list[int], table: proctree.Table) -> tuple[str | None, lis
                 cp = table.procs[c]
                 if cp.is_claude:
                     claudes.append(c)
+                elif cp.is_harness:
+                    # Its own start command: what it put between itself and
+                    # Claude (a model gateway, say) is part of it. Nothing
+                    # but Claude can say it is idle, so without one it is
+                    # running something.
+                    inner = table.claudes_under(c)
+                    claudes += inner
+                    if not inner:
+                        kid = next(iter(table.kids.get(c, ())), None)
+                        found = found or f"running {table.procs[kid].comm if kid in table.procs else 'its start command'}"
                 else:
                     found = found or f"running {cp.comm}"
         for cr in claudes:
@@ -157,8 +172,15 @@ def has_claude(roots: list[int], table: proctree.Table, state: str | None) -> bo
 
 def status() -> dict[str, dict[str, Any]]:
     """name → {"busy": reason | None, "reasons": [all of them],
-    "idle_since": unix, "stops_at": unix | None}, as of the last tick."""
+    "idle_since": unix, "stops_at": unix | None, "elsewhere": host | None
+    (it runs on another model service, with no start command saved)}, as of
+    the last tick."""
     return _status
+
+
+def restart_idle_clock(name: str) -> None:
+    """Count *name*'s idle time from now."""
+    _busy_at[name] = time.time()
 
 
 async def tick() -> None:
@@ -173,8 +195,8 @@ async def tick() -> None:
         _cpu_prev.pop(gone, None)
     if not sessions:
         return
-    panes, details, claude = await asyncio.gather(
-        tmux.session_roots(), tmux.active_panes(), attention.claude_states())
+    panes, details, claude, procs = await asyncio.gather(
+        tmux.session_roots(), tmux.active_panes(), attention.claude_states(), tmux.claude_procs())
     table = await asyncio.to_thread(proctree.snapshot)
     stick = sticky.load()
     meta = session_meta.load()
@@ -189,13 +211,19 @@ async def tick() -> None:
             _busy_at[s.name] = now
         m = meta.get(s.name, {})
         idle_since = max(_busy_at.get(s.name, _started), s.activity, s.created, m.get("opened", 0))
-        limit = cfg.idle_stop_sticky_min if s.name in stick else cfg.idle_stop_other_min
+        limit = (0 if m.get("awake") else
+                 cfg.idle_stop_sticky_min if s.name in stick else cfg.idle_stop_other_min)
         resumable = bool(m.get("cwd") or stick.get(s.name, {}).get("cwd") or cwd)
         claude_in = has_claude(roots, table, state)
-        stoppable = bool(limit and resumable and claude_in and not reason)
+        # On another model, started by hand: stopped, it would come back as
+        # plain `claude`. Not by itself, until it has a start command.
+        elsewhere = None
+        if not m.get("harness"):
+            elsewhere = next(filter(None, (tmux.other_service(p.pid) for p in procs.get(s.name, []))), None)
+        stoppable = bool(limit and resumable and claude_in and not reason and not elsewhere)
         stops_at = idle_since + limit * 60 if stoppable else None
         _status[s.name] = {"busy": reason, "reasons": reasons, "idle_since": int(idle_since),
-                           "stops_at": int(stops_at) if stops_at else None}
+                           "stops_at": int(stops_at) if stops_at else None, "elsewhere": elsewhere}
 
         if now - _details_at.get(s.name, 0) >= DETAILS_EVERY_S:
             _details_at[s.name] = now
@@ -212,6 +240,10 @@ async def tick() -> None:
             if attention.asking(s.name) or PROMPT_RE.search("\n".join(screen[-15:])):
                 _busy_at[s.name] = now
                 _status[s.name].update(busy="waiting for an answer", stops_at=None)
+                continue
+            # Marked while this pass was under way.
+            if session_meta.is_awake(s.name):
+                _status[s.name]["stops_at"] = None
                 continue
             log.info("idle stop: %s (%s) — idle %.1f h, limit %d min",
                      s.name, "sticky" if s.name in stick else "ephemeral",
@@ -242,19 +274,21 @@ def _transcript_exists(cwd: str, claude_id: str) -> bool:
 
 
 def resume_command(cwd: str, claude_id: str | None, shell: bool = False,
-                   job: str | None = None) -> str:
+                   job: str | None = None, command: str | None = None) -> str:
     """The conversation the session was on when known (and its transcript is
     still there); otherwise the directory's most recent one. A session that
     never ran Claude gets its shell back. One that was showing a Claude
     background session attaches to it again (which restarts it if it was
-    stopped), as long as Claude still has it on record."""
-    if shell:
+    stopped), as long as Claude still has it on record. ``command``: its
+    own start command (harness.py). Without a conversation on record that
+    may not even be a Claude, so it is started with no arguments."""
+    if shell and not command:
         return f"exec {shlex.quote(os.environ.get('SHELL') or '/bin/bash')} -i"
     if tmux.job_known(job):
         return tmux.wrap_in_shell(f"claude attach {shlex.quote(str(job))}")
     if claude_id and session_meta.UUID_RE.match(claude_id) and _transcript_exists(cwd, claude_id):
-        return tmux.wrap_in_shell(plan_usage.claude_command(f"--resume {shlex.quote(claude_id)}"))
-    return tmux.wrap_in_shell(plan_usage.claude_command("--continue"))
+        return tmux.wrap_in_shell(harness.line(command, f"--resume {shlex.quote(claude_id)}"))
+    return tmux.wrap_in_shell(harness.line(command, "" if command and not claude_id else "--continue"))
 
 
 class Resumable(NamedTuple):
@@ -262,12 +296,13 @@ class Resumable(NamedTuple):
     claude: str | None
     shell: bool
     job: str | None = None
+    harness: str | None = None
 
 
 def resumable(name: str) -> Resumable | None:
     m = session_meta.load().get(name, {})
     cwd = m.get("cwd") or sticky.load().get(name, {}).get("cwd")
-    return Resumable(cwd, m.get("claude"), bool(m.get("shell")), m.get("job")) if cwd else None
+    return Resumable(cwd, m.get("claude"), bool(m.get("shell")), m.get("job"), m.get("harness")) if cwd else None
 
 
 def ended_note(name: str) -> str:
@@ -288,7 +323,7 @@ async def resume(name: str, *, capped: bool = True) -> None:
     target = resumable(name)
     if target is None:
         raise LifecycleError(404, "nothing to resume: its directory isn't known")
-    cwd, claude_id, shell, job = target
+    cwd, claude_id, shell, job, command = target
     # A project in the archive comes back first (archive.py): this folder,
     # or one it is in (then it doesn't even exist until that is done). It
     # takes minutes, so it isn't waited for here: 202 says "started, ask
@@ -323,11 +358,11 @@ async def resume(name: str, *, capped: bool = True) -> None:
         raise LifecycleError(403, f"directory is outside the allowed root: {cwd}")
     if capped and await tmux.at_session_cap():
         raise LifecycleError(429, f"session limit reached ({tmux.MAX_SESSIONS})")
-    await tmux.create_session(name, command=resume_command(str(resolved), claude_id, shell, job),
+    await tmux.create_session(name, command=resume_command(str(resolved), claude_id, shell, job, command),
                               cwd=str(resolved))
     session_meta.mark_running(name)
     _busy_at[name] = time.time()
-    log.info("resumed session %r in %s (%s)", name, resolved,
+    log.info("resumed session %r in %s%s (%s)", name, resolved, f" with {harness.program(command)}" if command else "",
              "shell" if shell else f"background session {job}" if tmux.job_known(job) else f"conversation {claude_id}" if claude_id else "latest conversation")
 
 
@@ -402,7 +437,8 @@ async def forget(name: str) -> None:
 
 async def boot_restore() -> None:
     """At boot — a tmux server that started with ccpipe, so every session
-    died since ccpipe last ran — start the most recently used
+    died since ccpipe last ran — start the sessions kept awake (not one you
+    had stopped yourself) and, besides those, the most recently used
     ``boot_sticky`` sticky and ``boot_other`` other sessions.
 
     A backend restart (deploy) finds the tmux server already running and
@@ -429,10 +465,14 @@ async def boot_restore() -> None:
     def recency(n: str) -> int:
         return session_meta.last_used(meta.get(n, {}))
 
-    picks = (sorted((n for n in names if n in stick), key=recency, reverse=True)[:cfg.boot_sticky]
-             + sorted((n for n in names if n not in stick), key=recency, reverse=True)[:cfg.boot_other])
-    log.info("boot: starting %d of %d remembered sessions (%d sticky, %d other max): %s",
-             len(picks), len(names), cfg.boot_sticky, cfg.boot_other, ", ".join(picks) or "none")
+    awake = sorted(n for n in names if meta.get(n, {}).get("awake")
+                   and meta[n].get("stop_reason") != "stopped")
+    rest = names - set(awake)
+    picks = (awake
+             + sorted((n for n in rest if n in stick), key=recency, reverse=True)[:cfg.boot_sticky]
+             + sorted((n for n in rest if n not in stick), key=recency, reverse=True)[:cfg.boot_other])
+    log.info("boot: starting %d of %d remembered sessions (%d kept awake, %d sticky, %d other max): %s",
+             len(picks), len(names), len(awake), cfg.boot_sticky, cfg.boot_other, ", ".join(picks) or "none")
 
     async def one(n: str) -> None:
         try:

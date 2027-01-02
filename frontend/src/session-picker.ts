@@ -39,6 +39,7 @@ import { fireResponseReady } from "./notifications";
 import { pushCovers, tidyNotifications } from "./push";
 import { bar, fmtBytes, loadStatsPrefs, onStatsPrefs } from "./sysviz";
 import { openArchiveDialog } from "./archive-dialog";
+import { harnessPicker, openHarnessDialog } from "./harness";
 // `./settings` is dynamically imported in the gear click handler so it
 // stays out of the session-picker chunk.
 
@@ -78,6 +79,14 @@ type SessionInfo = {
   priority?: "normal" | "background" | null;
   /** A background session whose memory is being held back right now. */
   mem_held?: boolean;
+  /** Kept awake: nothing automatic stops, restarts or archives it. */
+  awake?: boolean;
+  /** The command it is started with, when not claude. */
+  harness?: string | null;
+  /** It runs on another model service (this host) with no start command saved. */
+  elsewhere?: string | null;
+  /** Claude's temporary files for its project (bytes). Absent from an older backend. */
+  scratch?: number | null;
   /** Its Claude is older than the installed Claude Code; `blocked` is why
    * it can't be restarted on the new one right now (null = it can). */
   update?: { from: string; to: string; blocked: string | null } | null;
@@ -96,6 +105,9 @@ type StoppedInfo = {
   /** Never ran Claude: it resumes as a plain shell. */
   shell?: boolean;
   disk: number | null;
+  scratch?: number | null;
+  awake?: boolean;
+  harness?: string | null;
   /** Its project is in the archive, or on its way there or back. */
   archive?: ArchiveInfo | null;
   /** This host can archive projects (an archive directory is set up). */
@@ -145,7 +157,7 @@ type ClaudeSession = {
 };
 
 type View = "compact" | "detailed" | "grid";
-type Sort = "activity" | "opened" | "created" | "name" | "cpu" | "memory" | "disk";
+type Sort = "activity" | "opened" | "created" | "name" | "cpu" | "memory" | "disk" | "scratch";
 type State = "asking" | "working" | "task" | "done" | "open" | "idle" | "stopped";
 
 const VIEWS: ReadonlyArray<{ id: View; label: string; icon: string }> = [
@@ -161,6 +173,7 @@ const SORTS: ReadonlyArray<{ id: Sort; label: string }> = [
   { id: "cpu", label: "cpu" },
   { id: "memory", label: "memory" },
   { id: "disk", label: "disk" },
+  { id: "scratch", label: "scratch space" },
 ];
 const SORTERS: Record<Sort, (a: SessionInfo, b: SessionInfo) => number> = {
   activity: (a, b) => b.activity - a.activity || b.created - a.created,
@@ -170,6 +183,7 @@ const SORTERS: Record<Sort, (a: SessionInfo, b: SessionInfo) => number> = {
   cpu: (a, b) => (b.cpu ?? -1) - (a.cpu ?? -1) || a.name.localeCompare(b.name),
   memory: (a, b) => (b.mem ?? -1) - (a.mem ?? -1) || a.name.localeCompare(b.name),
   disk: (a, b) => (b.disk ?? -1) - (a.disk ?? -1) || a.name.localeCompare(b.name),
+  scratch: (a, b) => (b.scratch ?? -1) - (a.scratch ?? -1) || a.name.localeCompare(b.name),
 };
 const STATE_LABEL: Record<State, string> = {
   asking: "Claude is waiting for you",
@@ -506,6 +520,14 @@ export function renderSessionPicker(
   nameField.append(nameLabel, nameInput);
   createBody.append(nameField);
 
+  // What starts it
+  const harnessField = h("div", "picker__field");
+  const harnessLabel = h("label", undefined, "start with");
+  harnessLabel.htmlFor = "picker-harness";
+  const harness = harnessPicker("picker-harness");
+  harnessField.append(harnessLabel, harness.el);
+  createBody.append(harnessField);
+
   const actionRow = h("div", "picker__create__actions");
   const startBtn = h("button", "btn btn--primary", "start session");
   startBtn.type = "button";
@@ -762,6 +784,7 @@ export function renderSessionPicker(
     try {
       const body: Record<string, string> = { name, cwd };
       if (resumeSelectedId) body.resumeSessionId = resumeSelectedId;
+      if (harness.value()) body.harness = harness.value();
       await apiJson<SessionInfo>("/api/sessions", { method: "POST", body: JSON.stringify(body) });
       pushRecentDir(cwd);
       onPick(name);
@@ -888,6 +911,28 @@ export function renderSessionPicker(
       "Stop it if running and remove it from the list for good",
       () => apiJson(`/api/sessions/${enc}/forget`, { method: "POST" }));
 
+    const awakeItem = menuItem(s.awake ? "let it sleep" : "keep awake");
+    awakeItem.title = s.awake
+      ? "Let it be stopped when idle again (Settings → Sessions); its idle time starts from now"
+      : "Never stop it for being idle, restart it for an update or archive it by itself, and start it at boot";
+    awakeItem.addEventListener("click", async (e) => {
+      e.stopPropagation();
+      closeMenu();
+      try {
+        await apiJson(`/api/sessions/${enc}/awake`, { method: "POST", body: JSON.stringify({ awake: !s.awake }) });
+      } catch (err) {
+        showError(`${awakeItem.textContent} failed: ${(err as Error).message}`);
+      }
+      void load("full");
+    });
+    const commandItem = menuItem("start command…");
+    commandItem.title = `Started with ${s.harness ?? "claude"}`;
+    commandItem.addEventListener("click", (e) => {
+      e.stopPropagation();
+      closeMenu();
+      openHarnessDialog(s.name, s.harness, { running: !stopped, elsewhere: s.elsewhere }, () => { void load("full"); });
+    });
+
     if (stopped) {
       const resumeItem = menuItem("resume");
       resumeItem.title = stopped.shell
@@ -896,7 +941,9 @@ export function renderSessionPicker(
           ? "Start it again in its directory, on the conversation it was on"
           : "Start it again in its directory, on that directory's latest conversation";
       resumeItem.addEventListener("click", (e) => { e.stopPropagation(); closeMenu(); void resumeAndOpen(s.name); });
-      menu.append(resumeItem);
+      menu.append(resumeItem, commandItem);
+      // Only to take it off: a stopped session isn't awake.
+      if (s.awake) menu.append(awakeItem);
       const arch = stopped.archive;
       const busy = !!arch?.job && !arch.job.finished;
       const post = (what: string): Promise<unknown> => apiJson(`/api/archive/${what}`,
@@ -942,7 +989,7 @@ export function renderSessionPicker(
       const stopItem = confirmItem("stop",
         "Stop its processes to free memory; it stays listed and resumes (same conversation) when opened",
         () => apiJson(`/api/sessions/${enc}/stop`, { method: "POST" }));
-      menu.append(openItem, renameItem, stickyItem);
+      menu.append(openItem, renameItem, stickyItem, awakeItem, commandItem);
       if (s.priority) {
         const toBackground = s.priority !== "background";
         const prioItem = menuItem(toBackground ? "run in background" : "run normally");
@@ -1089,7 +1136,7 @@ export function renderSessionPicker(
   };
 
   // RAM / disk cell: the number, and a bar relative to the largest shown.
-  const useCell = (kind: "ram" | "disk", bytes: number | null | undefined, max: number): HTMLElement => {
+  const useCell = (kind: "ram" | "disk" | "scratch", bytes: number | null | undefined, max: number): HTMLElement => {
     const el = h("span", `sess__use sess__use--${kind}`);
     if (bytes === null || bytes === undefined) {
       el.append(h("span", "sess__use-k", kind), h("span", "sess__use-v", "—"));
@@ -1099,7 +1146,11 @@ export function renderSessionPicker(
       bar(max > 0 ? (bytes / max) * 100 : 0, "sv-bar--rel"));
     el.title = kind === "ram"
       ? `${fmtBytes(bytes)} of memory: Claude, its helpers and anything they started`
-      : `${fmtBytes(bytes)} on disk in its project directory`;
+      : kind === "disk" ? `${fmtBytes(bytes)} on disk in its project directory`
+      : `${fmtBytes(bytes)} of scratch files: what Claude put in its temporary folders while working on this `
+        + "project, outside the project directory (Settings → Sessions → scratch space)";
+    // Little of it is the normal case: a narrow row leaves it out (styles.css).
+    if (kind === "scratch" && bytes < 100 * 2 ** 20) el.classList.add("sess__use--little");
     return el;
   };
 
@@ -1122,12 +1173,13 @@ export function renderSessionPicker(
   const asInfo = (st: StoppedInfo): SessionInfo => ({
     name: st.name, windows: 1, attached: false, created: st.created, sticky: st.sticky,
     activity: st.stopped, opened: st.opened, clients: 0, cwd: st.cwd, title: null,
-    disk: st.disk, mem: null, cpu: null,
+    disk: st.disk, mem: null, cpu: null, scratch: st.scratch, awake: st.awake, harness: st.harness,
   });
 
   let maxCpu = 0;
   let maxMem = 0;
   let maxDisk = 0;
+  let maxScratch = 0;
 
   const renderItem = (s: SessionInfo, i: number, stopped?: StoppedInfo): HTMLElement => {
     const item = h("div", `sess sess--${view}`);
@@ -1164,6 +1216,21 @@ export function renderSessionPicker(
       const b = h("span", "sess__badge sess__badge--update", "update");
       b.title = `Running Claude Code ${s.update.from}; ${s.update.to} is installed. `
         + (s.update.blocked ? `Not restarting now: ${s.update.blocked}.` : "It can be restarted now (\u22ee menu).");
+      titleRow.append(b);
+    }
+    if (s.awake) {
+      const b = h("span", "sess__badge", "awake");
+      b.title = "Kept awake: never stopped for being idle, and started at boot";
+      titleRow.append(b);
+    }
+    if (s.harness) {
+      const b = h("span", "sess__badge sess__badge--harness", s.harness);
+      b.title = `Started with ${s.harness}`;
+      titleRow.append(b);
+    } else if (s.elsewhere) {
+      const b = h("span", "sess__badge sess__badge--update", "no start command");
+      b.title = `Running on another model service (${s.elsewhere}), started by hand. Opened again after a stop it would `
+        + "be plain claude, so ccpipe won't stop or restart it by itself. ⋮ menu → start command.";
       titleRow.append(b);
     }
     if (s.priority === "background") {
@@ -1234,6 +1301,7 @@ export function renderSessionPicker(
     const cpu = cpuCell(stopped ? undefined : s.cpu, maxCpu);
     const ram = useCell("ram", stopped ? undefined : s.mem, maxMem);
     const disk = useCell("disk", s.disk, maxDisk);
+    const scratch = useCell("scratch", s.scratch, maxScratch);
 
     const actions = buildActions(s, nameEl, stopped);
 
@@ -1246,7 +1314,7 @@ export function renderSessionPicker(
       // Two table columns on a wide screen (display: contents); one short
       // line on a phone.
       const uses = h("div", "sess__uses");
-      uses.append(cpu, ram, disk);
+      uses.append(cpu, ram, disk, scratch);
       item.append(dot, main, cwd, activity, uses, dates, actions);
     } else {
       const head = h("div", "sess__head");
@@ -1266,7 +1334,7 @@ export function renderSessionPicker(
       const foot = h("div", "sess__foot");
       foot.append(cwd, activity);
       const use = h("div", "sess__uses");
-      use.append(cpu, ram, disk);
+      use.append(cpu, ram, disk, scratch);
       item.append(head, taskEl, preview, foot, use);
       if (stopEl) item.append(stopEl);
       item.append(dates);
@@ -1310,6 +1378,7 @@ export function renderSessionPicker(
     };
     thead.append(col("session", "name"), col("directory", null), col("activity", "activity"),
       col("cpu", "cpu", "picker__th--use"), col("memory", "memory", "picker__th--use"), col("disk", "disk", "picker__th--use"),
+      col("scratch", "scratch", "picker__th--use"),
       col("last opened", "opened"), col("created", "created"), h("span"));
   };
 
@@ -1394,6 +1463,7 @@ export function renderSessionPicker(
     maxCpu = Math.max(0, ...shown.map((s) => s.cpu ?? 0));
     maxMem = Math.max(0, ...shown.map((s) => s.mem ?? 0));
     maxDisk = Math.max(0, ...shown.map((s) => s.disk ?? 0), ...shownStopped.map(({ st }) => st.disk ?? 0));
+    maxScratch = Math.max(0, ...shown.map((s) => s.scratch ?? 0), ...shownStopped.map(({ st }) => st.scratch ?? 0));
 
     observer?.disconnect();
     previewTargets.clear();

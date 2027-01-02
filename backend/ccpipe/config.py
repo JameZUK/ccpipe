@@ -18,6 +18,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
+from . import harness
 from .paths import state_dir
 
 log = logging.getLogger(__name__)
@@ -121,6 +122,8 @@ class SessionsConfig:
     boot_other: int = 0
     idle_stop_other_min: int = 120
     idle_stop_sticky_min: int = 1440
+    # Start commands to offer besides ``claude`` (harness.py).
+    harnesses: list[str] = field(default_factory=list)
 
     @classmethod
     def from_dict(cls, d: Any) -> "SessionsConfig":
@@ -134,6 +137,13 @@ class SessionsConfig:
                 pass
         c.auto_update = d.get("auto_update") is True
         c.archive_folders = d.get("archive_folders") is True
+        for item in (d.get("harnesses") if isinstance(d.get("harnesses"), list) else [])[:harness.MAX_KNOWN]:
+            try:
+                command = harness.clean(item)
+            except ValueError:
+                continue
+            if command and command not in c.harnesses:
+                c.harnesses.append(command)
         for k, top in (("archive_sticky_days", ARCHIVE_MAX_DAYS), ("archive_other_days", ARCHIVE_MAX_DAYS),
                        ("archive_hour", 23)):
             try:

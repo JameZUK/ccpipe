@@ -57,6 +57,11 @@ interface ArchiveEvent { at: number; name: string; path: string; kind: string; b
   convo_bytes?: number; freed?: number | null }
 interface ArchiveOverview { available: boolean; configured: boolean; destination: ArchiveDestination;
   keep_days: number; items: ArchiveItem[]; recent: ArchiveEvent[] }
+interface ScratchPlace { path: string; kind: string; owner: string | null; bytes: number; newest: number | null }
+interface ScratchProject { project: string; path: string | null; name: string | null; sessions: string[];
+  bytes: number; newest: number | null; places: ScratchPlace[] }
+interface ScratchOverview { measured_at: number | null; total: number; projects: ScratchProject[];
+  loose: Array<{ path: string; bytes: number }> }
 interface GitInfo { head: string | null; branch: string | null; uncommitted: boolean;
   remotes: Record<string, string>; last_commit: string | null }
 interface ArchiveDetails {
@@ -583,5 +588,54 @@ export function buildArchiveSection(): HTMLElement {
     }
   };
   void refresh();
+  return sec;
+}
+
+// "scratch space" (Sessions tab): how much disk Claude's temporary files
+// take, per project, and where the biggest of them are. Only shown: nothing
+// here deletes anything.
+export function buildScratchSection(): HTMLElement {
+  const { sec, rows } = section("scratch space");
+  const summary = h("p", "modal__note", "loading\u2026");
+  const list = h("div", "arch");
+  rows.replaceWith(h("p", "modal__note",
+    "What Claude put in its temporary folders while working on a project: outside the project's own directory, "
+    + "and not part of its \u201cdisk\u201d figure."), summary, list);
+
+  const entry = (name: string, chips: string[], meta: string, bytes: number, places: ScratchPlace[]): HTMLElement => {
+    const el = h("div", "arch__item");
+    const line = h("div", "arch__row");
+    const main = h("div", "arch__main");
+    const title = h("div", "arch__name");
+    title.append(h("span", undefined, name), ...chips.map((c) => h("span", "arch__chip", c)));
+    main.append(title, h("div", "arch__meta", meta));
+    line.append(main, h("span", "scratch__size", fmtBytes(bytes)));
+    el.append(line);
+    if (places.length) {
+      const more = h("details", "scratch__more");
+      more.append(h("summary", undefined, places.length > 1 ? `the ${places.length} biggest folders` : "its folder"));
+      for (const p of places) {
+        const changed = p.newest ? `, changed ${when(p.newest)}` : "";
+        more.append(h("div", "arch__meta", `${fmtBytes(p.bytes)}${changed}`), h("code", "scratch__path", p.path));
+      }
+      el.append(more);
+    }
+    return el;
+  };
+
+  void apiJson<ScratchOverview>("/api/scratch").then((o) => {
+    if (o.measured_at === null) {
+      summary.textContent = "Not measured yet: that happens every 15 minutes while the session list is open.";
+      return;
+    }
+    summary.textContent = `${fmtBytes(o.total)} in all, measured ${when(o.measured_at)}.`;
+    for (const p of o.projects) {
+      const meta = [p.path ?? "", p.newest ? `last changed ${when(p.newest)}` : ""].filter(Boolean).join(" \u00b7 ");
+      list.append(entry(p.name ?? "conversations that no longer exist", p.sessions, meta, p.bytes, p.places));
+    }
+    for (const l of o.loose) {
+      list.append(entry("other temporary files", [], `${l.path} \u00b7 left by programs, not in a Claude folder`, l.bytes, []));
+    }
+  }).catch(() => { sec.hidden = true; });         // an older backend
   return sec;
 }

@@ -934,6 +934,11 @@ a:hover { color: var(--fg); }
 /* A background session: deliberately quiet, it isn't asking for anything. */
 .sess__badge--bg { border-style: dashed; }
 .sess__badge--archived { border-style: dotted; }
+/* A start command can be 200 characters. */
+.sess__badge--harness { flex-shrink: 1; min-width: 3.5rem; max-width: 14rem; overflow: hidden; text-overflow: ellipsis; }
+.arch-dialog .error:empty { display: none; }
+.harness { display: flex; flex-direction: column; gap: var(--s-2); }
+.harness > * { width: 100%; }
 /* Settings → Sessions → archive: where archives go, then one row per
    project folder with its details underneath. */
 .arch__dest {
@@ -1002,6 +1007,10 @@ a:hover { color: var(--fg); }
 .arch-dialog__lead { margin: 0; font-size: var(--t-sm); }
 .arch-dialog__dim { margin: 0; font-size: var(--t-xs); color: var(--fg-dim); }
 .arch-dialog__foot { display: flex; justify-content: flex-end; gap: var(--s-2); }
+.scratch__size { flex-shrink: 0; font-size: var(--t-sm); font-variant-numeric: tabular-nums; }
+.scratch__more { font-size: var(--t-xs); color: var(--fg-dim); margin-top: var(--s-1); }
+.scratch__more summary { cursor: pointer; }
+.scratch__path { display: block; overflow-wrap: anywhere; user-select: all; margin-bottom: var(--s-2); }
 .arch__recent { margin-top: var(--s-4); display: flex; flex-direction: column; gap: 0.3rem; }
 .arch__recent-title { font-size: var(--t-xs); letter-spacing: 0.12em; text-transform: uppercase; color: var(--fg-dim); margin: 0; }
 @media (max-width: 640px) {
@@ -4496,6 +4505,8 @@ body.mobile .statusbar__controls .pill[data-role="tts"] svg { width: 1rem; heigh
 .sess__use-v { color: var(--fg-dim); font-variant-numeric: tabular-nums; white-space: nowrap; }
 .sess__use .sv-bar { flex: 1; min-width: 0.75rem; }
 .sess__uses { display: flex; gap: var(--s-4); }
+/* Shown in a line (phone, tablet, grid card) only where there is much of it. */
+.sess__uses .sess__use--little { display: none; }
 /* Spare width goes to the bars after each figure's text: cpu, ram and disk
    fit a 360 px phone's card without cutting the disk figure's bar. */
 .sess__uses .sess__use { flex: 1 1 auto; }
@@ -4517,7 +4528,7 @@ body.mobile .statusbar__controls .pill[data-role="tts"] svg { width: 1rem; heigh
 .picker-shell[data-view="detailed"] { max-width: 1320px; }
 .picker-shell[data-use="on"] .picker__thead,
 .picker-shell[data-use="on"] .sess--detailed {
-  grid-template-columns: 0.6rem minmax(0, 2.2fr) minmax(0, 1.2fr) 6rem 5rem 6.5rem 6.5rem 9.5rem 9.5rem 2.25rem;
+  grid-template-columns: 0.6rem minmax(0, 2.2fr) minmax(0, 1.2fr) 6rem 5rem 6rem 6rem 6rem 9.5rem 9.5rem 2.25rem;
 }
 /* Room for "needs permission" in the activity column where there's room. */
 @media (min-width: 1200px) {
@@ -4527,11 +4538,12 @@ body.mobile .statusbar__controls .pill[data-role="tts"] svg { width: 1rem; heigh
   }
   .picker-shell[data-use="on"] .picker__thead,
   .picker-shell[data-use="on"] .sess--detailed {
-    grid-template-columns: 0.6rem minmax(0, 2.2fr) minmax(0, 1.2fr) 8.5rem 5rem 6.5rem 6.5rem 9.5rem 9.5rem 2.25rem;
+    grid-template-columns: 0.6rem minmax(0, 2.2fr) minmax(0, 1.2fr) 8.5rem 5rem 6rem 6rem 6rem 9.5rem 9.5rem 2.25rem;
   }
 }
 /* Wide: cpu, memory and disk are table columns (the wrapper dissolves). */
 .sess--detailed .sess__uses { display: contents; }
+@media (min-width: 1100px) { .sess--detailed .sess__uses .sess__use--little { display: flex; } }
 .sess--detailed .sess__use { flex-direction: column; align-items: stretch; gap: 3px; }
 /* In the column layout flex: 1 would size the bar's HEIGHT to nothing. */
 .sess--detailed .sess__use .sv-bar { flex: none; width: 100%; }
@@ -4547,7 +4559,7 @@ body.mobile .statusbar__controls .pill[data-role="tts"] svg { width: 1rem; heigh
   }
   /* One short line — "cpu 4% ▬   ram 336 MB ▬   disk 1.2 GB ▬" — not bars
      across the row. On a narrow phone (360 px) the bars give way first. */
-  .sess--detailed > .sess__uses { grid-area: uses; display: flex; gap: var(--s-4); min-width: 0; }
+  .sess--detailed > .sess__uses { grid-area: uses; display: flex; flex-wrap: wrap; gap: 0.2rem var(--s-4); min-width: 0; }
   .sess--detailed .sess__uses .sess__use { flex: 0 1 auto; flex-direction: row; align-items: center; }
   /* A definite width: an empty bar's flex-basis alone counts as nothing in
      the cell's own size, so every bar sat at its minimum. */

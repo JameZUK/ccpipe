@@ -19,6 +19,10 @@ keeps what the session picker shows and what resuming needs:
                              e.g. one started over ssh): resumes as a shell
         "priority": "background",  yields CPU and memory to the other
                              sessions (priority.py); absent = normal
+        "awake":   true,     kept awake: nothing automatic stops, restarts or
+                             archives it, and it starts at boot
+        "harness": "qwen4",  the command it is started with instead of
+                             `claude` (harness.py); absent = claude
         "stopped": <unix>,   set while it isn't running
         "stop_reason": "idle" | "stopped" | "gone" | "update" (being
                              restarted on a newer Claude Code: claude_update.py)
@@ -42,7 +46,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from . import statefile
+from . import harness, statefile
 from .paths import state_dir
 
 log = logging.getLogger(__name__)
@@ -89,6 +93,14 @@ def _clean(info: Any) -> dict[str, Any]:
         out["job"] = job
     if info.get("priority") == "background":
         out["priority"] = "background"
+    if info.get("awake") is True:
+        out["awake"] = True
+    try:
+        command = harness.clean(info.get("harness"))
+    except ValueError:
+        command = None
+    if command:
+        out["harness"] = command
     reason = info.get("stop_reason")
     if reason in _REASONS and "stopped" in out:
         out["stop_reason"] = reason
@@ -207,6 +219,36 @@ def set_priority(name: str, level: str) -> None:
         else:
             entry.pop("priority", None)
         _save(data)
+
+
+def set_awake(name: str, on: bool) -> None:
+    """Keep the session awake, or let it sleep again. Raises OSError when
+    it can't be saved: the caller is answering a request to change it."""
+    with _lock:
+        data = load()
+        entry = data.setdefault(name, {})
+        if on:
+            entry["awake"] = True
+        else:
+            entry.pop("awake", None)
+        _save(data)
+
+
+def set_harness(name: str, command: str | None) -> None:
+    """The (cleaned) command to start it with from now on; None: claude.
+    Raises OSError when it can't be saved."""
+    with _lock:
+        data = load()
+        entry = data.setdefault(name, {})
+        if command:
+            entry["harness"] = command
+        else:
+            entry.pop("harness", None)
+        _save(data)
+
+
+def is_awake(name: str) -> bool:
+    return bool(load().get(name, {}).get("awake"))
 
 
 def rename(old: str, new: str) -> None:

@@ -331,6 +331,51 @@ Renaming a session keeps its record, sticky flag, draft and layout. Note
 that a stopped Claude's in-memory state is not kept — only the
 conversation history Claude itself persists.
 
+### Sessions kept awake
+
+`"awake": true` in `session_meta.json` (**⋮** → *keep awake*). Such a
+session has no idle limit, is left out of the automatic update restarts
+and the nightly archive pass, and starts at boot in addition to the
+configured counts, unless it was stopped by hand.
+
+### Start commands
+
+`"harness": "<command>"` in `session_meta.json` is what the session is
+started with instead of `claude` (`backend/ccpipe/harness.py`). The
+commands offered in the menus are kept under `sessions.harnesses` in
+`config.json`; remove one there to stop offering it.
+
+- It runs as `$SHELL -ic ': ccpipe-harness; <command> <arguments>'`, so
+  functions and aliases from your shell's start-up file exist.
+- The command is split into words and each word is quoted again, so
+  nothing in it is interpreted by the shell. Variables in front
+  (`NAME=value command`) are allowed; `;`, `|`, `&`, `<`, `>`, backquotes
+  and `$(` are refused.
+- ccpipe's status-line recorder (`--settings`, see
+  [Claude plan usage](#claude-plan-usage)) is added only to `claude`
+  itself, not to other commands.
+- Ctrl+Z does nothing, as in every other session: with bash and zsh, a
+  suspended Claude goes straight back to the foreground.
+- A Claude whose `ANTHROPIC_BASE_URL` points somewhere other than
+  ccpipe's own, in a session without a start command, is not stopped or
+  restarted automatically.
+
+### Scratch space
+
+Measured with `du` at idle priority every 15 minutes while someone is
+looking at the list (`backend/ccpipe/scratch.py`; `GET /api/scratch`):
+
+- `<temp>/claude-<uid>/<project>/<conversation>/` and
+  `<temp>/claude-<uid>/s/<number>/`, where `<temp>` is
+  `CLAUDE_CODE_TMPDIR`, `TMPDIR` (ccpipe's own, and those the running
+  Claudes were started with) or `/tmp`, and the number is derived from
+  the conversation's id;
+- `~/.claude/jobs/<job>/tmp/`, for Claude background sessions. The system
+  doesn't clean this one (systemd's defaults clean `/tmp` after 10 days
+  and `/var/tmp` after 30).
+
+These are internals of Claude Code and can change with an update.
+
 ### Archiving projects
 
 A project nobody has used for a while can be moved off the local disk

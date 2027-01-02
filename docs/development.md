@@ -130,6 +130,9 @@ backend/
     priority.py        Background sessions: a small CPU share, a soft
                        memory limit that follows what's spare, first to
                        go if memory runs out (per-pane systemd scopes)
+    harness.py         The command a session is started with (claude, or
+                       your own): checked, quoted, run in your shell
+    scratch.py         Claude's temporary folders, measured per project
     sysstats.py        Host CPU/mem/disk sampler + per-session PSS/CPU,
                        project sizes (du at idle priority)
     proctree.py        /proc process-table snapshot (busy detection,

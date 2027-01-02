@@ -35,6 +35,9 @@ How: an ordinary session is stopped and resumed (lifecycle.py, as an
 idle stop and a tap would). A background session is restarted by Claude
 itself, ``claude respawn <job>``, and the pane attached again.
 
+A session kept awake (session_meta "awake") is never restarted by itself:
+it is usually kept awake for just such a thing.
+
 One session per pass, and a session is tried once per installed version:
 if a restart didn't bring it up to date it isn't restarted again.
 """
@@ -102,6 +105,8 @@ def blocked_reason(s: tmux.TmuxSession, procs: list[tmux.ClaudeProc], panes: int
         return _STATUS_WHY["waiting"]
     if life is None:
         return "not checked yet"
+    if life.get("elsewhere"):
+        return f"it runs on another model service ({life['elsewhere']}); save its start command first"
     if running:
         return running
     if not manual and s.clients > 0:
@@ -196,8 +201,9 @@ async def _pass() -> None:
         _tried.pop(gone, None)
     if not app_config.load().sessions.auto_update:
         return
+    meta = await asyncio.to_thread(session_meta.load)
     for name, st in _status.items():
-        if st["blocked"] or _tried.get(name) == st["to"]:
+        if st["blocked"] or _tried.get(name) == st["to"] or meta.get(name, {}).get("awake"):
             continue
         try:
             await restart(name)

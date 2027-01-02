@@ -25,8 +25,8 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 from .. import config as app_config
-from .. import (archive, attention, claude_update, drafts, lifecycle, plan_usage, priority, session_meta, sticky,
-                sysstats, tmux, tmux_ui)
+from .. import (archive, attention, claude_update, drafts, harness, lifecycle, priority, scratch, session_meta,
+                sticky, sysstats, tmux, tmux_ui)
 from . import layouts
 from ..auth import AuthDep, CsrfDep, SameOriginDep
 from ..paths import claude_project_dir
@@ -105,6 +105,16 @@ class SessionInfo(BaseModel):
     # memory is being held back right now, so it runs slower.
     priority: str | None = None
     mem_held: bool = False
+    # Kept awake: nothing automatic stops, restarts or archives it
+    # (lifecycle.py), and it starts at boot.
+    awake: bool = False
+    # The command it is started with, when not claude (harness.py), and the
+    # host of the model service it runs on when that is another one and it
+    # has no start command: it would come back as plain claude.
+    harness: str | None = None
+    elsewhere: str | None = None
+    # Claude's temporary files for its project (scratch.py), bytes.
+    scratch: int | None = None
     # Its Claude is older than the installed Claude Code (claude_update.py):
     # {"from", "to", "blocked": why it can't be restarted now | None}.
     update: dict[str, Any] | None = None
@@ -125,6 +135,9 @@ class StoppedSessionInfo(BaseModel):
     conversation: bool = False
     # Never seen running Claude: it resumes as a plain shell.
     shell: bool = False
+    awake: bool = False
+    harness: str | None = None
+    scratch: int | None = None
     disk: int | None = None
     # Its project is in the archive, or on its way there or back
     # (archive.py): {"path", "state", "at", "bytes", "freed", "job": {...}}.
@@ -147,6 +160,8 @@ class SessionsConfigBody(BaseModel):
     # 0 = never; otherwise 15 min .. 30 days (clamped).
     idle_stop_sticky_min: int | None = Field(default=None, ge=0, le=app_config.IDLE_MAX_MIN)
     idle_stop_other_min: int | None = Field(default=None, ge=0, le=app_config.IDLE_MAX_MIN)
+    # Start commands to offer (harness.py).
+    harnesses: list[str] | None = Field(default=None, max_length=harness.MAX_KNOWN)
 
 
 class CreateSessionBody(BaseModel):
@@ -155,6 +170,9 @@ class CreateSessionBody(BaseModel):
     cwd: str | None = None
     # Optional Claude sessionId (UUID) to resume.
     resumeSessionId: str | None = None
+    # The command to start it with, now and whenever it is resumed
+    # (harness.py); None: claude.
+    harness: str | None = Field(default=None, max_length=1000)
 
 
 class RenameSessionBody(BaseModel):
@@ -167,6 +185,14 @@ class StickyBody(BaseModel):
 
 class PriorityBody(BaseModel):
     level: Literal["normal", "background"]
+
+
+class AwakeBody(BaseModel):
+    awake: bool
+
+
+class HarnessBody(BaseModel):
+    command: str | None = Field(default=None, max_length=1000)
 
 
 _HOSTNAME = socket.gethostname()
@@ -204,12 +230,16 @@ def _to_session_info(s: tmux.TmuxSession, sticky_names: set[str],
         disk=sysstats.project_size(cwd),
         busy=idle.get("busy"),
         idle_since=idle.get("idle_since"),
-        stops_at=idle.get("stops_at"),
+        stops_at=None if m.get("awake") else idle.get("stops_at"),
         claude=cstate,
         claude_since=csince or None,
         attention=_attention_of(s.name),
         priority=priority.level_of(m) if priority.available() else None,
         mem_held=priority.held(s.name),
+        awake=bool(m.get("awake")),
+        harness=m.get("harness"),
+        elsewhere=None if m.get("harness") else idle.get("elsewhere"),
+        scratch=scratch.usage(cwd),
         update=claude_update.status(s.name),
     )
 
@@ -317,15 +347,16 @@ async def create_session(body: CreateSessionBody) -> SessionInfo:
             raise HTTPException(status_code=409, detail="that folder is on its way back from the archive: "
                                 "try again when it is there")
 
+    start = await _start_command(body.harness)
     if body.resumeSessionId:
         if not _UUID_RE.match(body.resumeSessionId):
             raise HTTPException(status_code=400, detail="invalid resumeSessionId")
         # shlex.quote is belt-and-braces: the UUID regex already bounds
         # the value to [0-9a-fA-F-], but libtmux passes window_command
         # to a shell and we want zero ambiguity.
-        claude_cmd = plan_usage.claude_command(f"--resume {shlex.quote(body.resumeSessionId)}")
+        claude_cmd = harness.line(start, f"--resume {shlex.quote(body.resumeSessionId)}")
     else:
-        claude_cmd = plan_usage.claude_command()
+        claude_cmd = harness.line(start)
 
     # Wrap in $SHELL -i so the tmux session survives claude exit and
     # drops to a prompt in the original cwd. Without this the only-pane
@@ -335,6 +366,12 @@ async def create_session(body: CreateSessionBody) -> SessionInfo:
 
     await tmux.create_session(name, command=command, cwd=cwd)
     await asyncio.to_thread(session_meta.note_created, name, None, cwd)
+    if start or session_meta.load().get(name, {}).get("harness"):
+        try:
+            session_meta.set_harness(name, start)
+            harness.remember(start)
+        except OSError as exc:
+            log.warning("could not save the start command of %s: %s", name, exc)
     info = await _session_info(name)
     if info is None:
         raise HTTPException(status_code=500, detail="session created but not found in list")
@@ -428,8 +465,8 @@ async def remembered_sessions() -> list[StoppedSessionInfo]:
             name=name, sticky=name in stick, created=m.get("created", 0),
             opened=m.get("opened", 0), stopped=m.get("stopped", 0),
             stop_reason=m.get("stop_reason", "gone"), cwd=cwd,
-            conversation=bool(m.get("claude")), shell=bool(m.get("shell")),
-            disk=sysstats.project_size(cwd), archive=archive.session_info(cwd),
+            conversation=bool(m.get("claude")), shell=bool(m.get("shell")), awake=bool(m.get("awake")),
+            harness=m.get("harness"), scratch=scratch.usage(cwd), disk=sysstats.project_size(cwd), archive=archive.session_info(cwd),
             can_archive=where is not None, archive_blocked=not_ready))
     out.sort(key=lambda i: max(i.opened, i.stopped, i.created), reverse=True)
     return out
@@ -560,6 +597,68 @@ async def set_priority_endpoint(name: str, body: PriorityBody) -> SessionInfo:
     if info is None:
         raise HTTPException(status_code=500, detail="session vanished")
     return info
+
+
+async def _start_command(text: str | None) -> str | None:
+    """A start command from a request, checked: one command, that exists."""
+    try:
+        command = harness.clean(text)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    if await harness.missing(command):
+        raise HTTPException(status_code=400,
+                            detail=f"your shell doesn't know the command {harness.program(command or '')}")
+    return command
+
+
+@router.get("/api/harnesses", dependencies=[AuthDep, SameOriginDep])
+async def harnesses() -> dict[str, Any]:
+    """The start commands to offer, each with the sessions that use it."""
+    return {"default": harness.DEFAULT, "items": harness.known()}
+
+
+@router.post("/api/sessions/{name}/harness", dependencies=[AuthDep, CsrfDep])
+async def set_harness_endpoint(name: str, body: HarnessBody) -> dict[str, str | None]:
+    """The command to start this session with from now on (empty: claude).
+    A running one is left alone: it applies the next time it starts."""
+    name = _lifecycle_name(name)
+    if name not in session_meta.load() and not await tmux.session_exists(name):
+        raise HTTPException(status_code=404, detail="session not found")
+    command = await _start_command(body.command)
+    try:
+        session_meta.set_harness(name, command)
+        harness.remember(command)
+    except OSError as exc:
+        log.warning("could not save the start command of %s: %s", name, exc)
+        raise HTTPException(status_code=500, detail="could not save the setting")
+    log.info("%r starts with %s from now on", name, harness.program(command) if command else harness.DEFAULT)
+    return {"harness": command}
+
+
+@router.get("/api/scratch", dependencies=[AuthDep, SameOriginDep])
+async def scratch_overview() -> dict[str, Any]:
+    """How much disk Claude's temporary files take, per project."""
+    sysstats.touch()
+    return await asyncio.to_thread(scratch.overview)
+
+
+@router.post("/api/sessions/{name}/awake", dependencies=[AuthDep, CsrfDep])
+async def set_awake_endpoint(name: str, body: AwakeBody) -> dict[str, bool]:
+    """Keep a session awake (never idle-stopped, restarted for an update or
+    archived by itself; started at boot), or let it sleep again. Also for a
+    stopped one: what it changes there is the boot and the archive."""
+    name = _lifecycle_name(name)
+    if name not in session_meta.load() and not await tmux.session_exists(name):
+        raise HTTPException(status_code=404, detail="session not found")
+    try:
+        session_meta.set_awake(name, body.awake)
+    except OSError as exc:
+        log.warning("could not save keep-awake for %s: %s", name, exc)
+        raise HTTPException(status_code=500, detail="could not save the setting")
+    if not body.awake:
+        lifecycle.restart_idle_clock(name)     # not stopped the minute after, for the days it was kept
+    log.info("%r is %s", name, "kept awake" if body.awake else "allowed to sleep again")
+    return {"awake": body.awake}
 
 
 # ─── Claude Code session listing + export ─────────────────────────────────

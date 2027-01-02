@@ -13,6 +13,8 @@ from collections import defaultdict
 from dataclasses import dataclass, field
 from functools import cached_property
 
+from . import harness
+
 CLK_TCK = os.sysconf("SC_CLK_TCK") if hasattr(os, "sysconf") else 100
 
 # Claude Code runs every Bash-tool command — foreground or background — as
@@ -51,6 +53,12 @@ class Proc:
         return any(os.path.basename(a) in ("claude", "cli.js") and "claude" in a for a in head)
 
     @property
+    def is_harness(self) -> bool:
+        """The shell ccpipe runs a session's own start command in (harness.py)."""
+        argv = self.argv
+        return len(argv) > 2 and argv[1] == "-ic" and argv[2].startswith(harness.MARK)
+
+    @property
     def is_claude_task(self) -> bool:
         return any(CLAUDE_TASK_MARKER in a for a in self.argv)
 
@@ -67,6 +75,19 @@ class Table:
             p = stack.pop()
             if p in self.procs:
                 out.append(p)
+                stack.extend(self.kids.get(p, ()))
+        return out
+
+    def claudes_under(self, pid: int) -> list[int]:
+        """The Claudes at or below *pid*, not those a Claude started."""
+        out, stack = [], [pid]
+        while stack:
+            p = stack.pop()
+            if p not in self.procs:
+                continue
+            if self.procs[p].is_claude:
+                out.append(p)
+            else:
                 stack.extend(self.kids.get(p, ()))
         return out
 

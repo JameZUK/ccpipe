@@ -2091,6 +2091,7 @@ async def overview(folders: bool = True, *, look: bool = True) -> list[dict[str,
         item["running"] = item["running"] or name in live
         item["last_used"] = max(item["last_used"], session_meta.last_used(meta.get(name, {})))
     cwds = {n: e.get("cwd") for n, e in meta.items()}
+    awake = [e["cwd"] for e in meta.values() if e.get("awake") and e.get("cwd")]
 
     def build() -> list[dict[str, Any]]:
         paths = dict(by_cwd)
@@ -2126,6 +2127,8 @@ async def overview(folders: bool = True, *, look: bool = True) -> list[dict[str,
             days = cfg.archive_sticky_days if item["sticky"] else cfg.archive_other_days
             if not item["sessions"] and not cfg.archive_folders:
                 days = 0
+            if any(_under(c, path) for c in awake):
+                days = 0                              # kept awake: only by hand
             newest = check["newest"] if check else None
             # What "unused" is measured from: the later of the last session
             # use and the last time a file in it was read or changed.

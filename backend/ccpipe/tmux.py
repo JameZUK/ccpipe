@@ -15,6 +15,7 @@ import re
 import shlex
 import shutil
 import time
+import urllib.parse
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -977,6 +978,17 @@ class ClaudeProc:
     version: str
     sid: str
     job: str | None = None      # a background session the pane is attached to
+
+
+def other_service(pid: int) -> str | None:
+    """The host a Claude was told to get its model from, when that isn't
+    where a plain ``claude`` started by ccpipe would: another model, which
+    a restart as plain ``claude`` would silently take away."""
+    url = _read_env(pid, "ANTHROPIC_BASE_URL")
+    if not url or url == os.environ.get("ANTHROPIC_BASE_URL"):
+        return None
+    host = urllib.parse.urlsplit(url).hostname or url
+    return None if host == "anthropic.com" or host.endswith(".anthropic.com") else host
 
 
 def _under(pid: int, ancestor: int) -> bool:

@@ -4,7 +4,10 @@
 
 - [The session list](#the-session-list)
 - [Stopped sessions come back](#stopped-sessions-come-back)
+- [Keeping a session awake](#keeping-a-session-awake)
 - [Starting a session](#starting-a-session)
+- [Another model or start command](#another-model-or-start-command)
+- [Scratch space](#scratch-space)
 - [Tiles: several sessions on one screen](#tiles)
 - [tmux controls](#tmux-controls)
 
@@ -34,7 +37,8 @@ Each session shows:
   **finished** (a green ring, with the end of the reply) when Claude
   finished while no one was looking. These go to the top when the list
   is sorted. See [When Claude needs you](notifications.md).
-- **Its directory and resources:** CPU, memory and project size.
+- **Its directory and resources:** CPU, memory, project size and
+  [scratch space](#scratch-space).
   - CPU reads like `top`: 100% is one core busy, so a session using three
     cores shows 300%.
   - It covers Claude and everything it started, including short commands
@@ -44,7 +48,8 @@ Each session shows:
 - **auto-stop in 1h 57m** when it's idle and will be stopped (see below).
 
 Filter by name, task or directory (`/` jumps to the filter box). Sort by
-recent activity, last opened, newest, name, CPU, memory or disk. Pick a
+recent activity, last opened, newest, name, CPU, memory, disk or scratch
+space. Pick a
 compact list, a detailed table, or a grid of live screen previews. Each
 session's `⋮` menu opens, renames, stops or forgets it, or makes it
 sticky. Settings → Display → *status & graphs* turns the system panel
@@ -116,6 +121,25 @@ Two edge cases:
 
 The details are in
 [Configuration → Remembered, stopped and sticky sessions](../configuration.md#remembered-stopped-and-sticky-sessions).
+
+## Keeping a session awake
+
+**keep awake** in a session's **⋮** menu exempts it from everything
+ccpipe does by itself:
+
+- it is never stopped for being idle, whatever the idle limits say;
+- it isn't restarted for a Claude Code update (the **update** badge still
+  shows, and you can restart it from the menu);
+- its project isn't archived by the nightly pass;
+- it starts at boot, on top of the number set for sticky and other
+  sessions.
+
+It gets an **awake** badge. You can still stop or archive it yourself;
+after you stop it by hand it stays stopped at the next boot. **let it
+sleep** ends it, and the idle time counts from that moment.
+
+*Sticky* is milder: a sticky session has a longer idle limit and is
+earlier in line at boot.
 
 ## Leaving a session to work in the background
 
@@ -199,6 +223,55 @@ Markdown.
 <p align="center">
   <img src="../screenshots/Mobile-CreateSession.jpg" width="220" alt="The new session panel: a working directory with a browse button, three earlier Claude conversations from that directory to resume, each with its first prompt, age and a download button, and the session name">
 </p>
+
+## Another model or start command
+
+A session starts with `claude` unless you choose something else: under
+**start with** when you create it, or with **start command…** in its
+**⋮** menu later. ccpipe remembers the command with the session and uses
+it every time the session starts: when you open it after a stop, at boot
+and after an update. The session list shows it as a badge.
+
+It is meant for commands that run Claude Code on another model, such as
+a function in your `~/.bashrc`:
+
+```bash
+qwen4() { ANTHROPIC_BASE_URL=http://my-server:8080 claude --model qwen4 "$@"; }
+```
+
+- **Pass the arguments on** (`"$@"`). ccpipe adds `--resume
+  <conversation>` or `--continue` when it opens the session again.
+- **Functions, aliases, scripts and programs** all work: the command runs
+  in your interactive shell. `claude` with options of your own
+  (`claude --model opus`) works too.
+- **One command only.** Put anything longer in a function or a script.
+  ccpipe refuses a command your shell doesn't know.
+- **Changing it** doesn't touch the running Claude. It applies the next
+  time the session starts.
+- **Another program altogether** (not Claude Code) can be started this
+  way, but ccpipe can't tell whether it is working. It is started without
+  arguments and never stopped for being idle.
+
+**no start command** is a warning. The session runs on another model
+service, but was started by hand, so ccpipe doesn't know with what. It
+would come back as plain `claude`, so ccpipe won't stop or restart it by
+itself. Save its command to clear the warning.
+
+## Scratch space
+
+Claude keeps temporary files outside your project: scripts, downloads,
+builds, the output of background tasks. **Scratch** in the session list
+is how much disk they take for that session's project. On a narrow
+screen it shows from 100 MB up.
+
+Settings → Sessions → *scratch space* lists every project, including
+those without a session, with its biggest folders. *Conversations that no
+longer exist* are left-overs whose project can't be told any more, and
+*other temporary files* is what other programs left in your own temp
+directory.
+
+ccpipe only measures, every 15 minutes while the list is open. It
+deletes nothing.
 
 ## Tiles
 

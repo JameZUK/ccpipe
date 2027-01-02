@@ -136,6 +136,18 @@ touched (`priority.py`). The systemd call is an argv list, no shell. It
 needs no privilege: the scopes belong to the user manager. Nothing here
 can kill a session; the memory limit is a soft one (`memory.high`).
 
+## Start commands
+
+`POST /api/sessions/{name}/harness` and `harness` in `POST /api/sessions`
+name a command that runs as your user. That gives a signed-in user
+nothing new: every session is already a terminal. It does mean a request
+forged from another site would be worth something, so both need the usual
+auth and CSRF dependencies. The value must be a single command
+(`harness.clean`), every word is quoted before it reaches the shell, and
+it is checked again when read back from `session_meta.json` and
+`config.json`. `GET /api/scratch` only reports sizes and paths, and a
+temp folder that isn't the user's own, or is a link, is skipped.
+
 ## Archiving projects
 
 `/api/archive/*` can remove a whole project folder from the local disk,

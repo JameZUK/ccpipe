@@ -12,7 +12,8 @@ session bar.
   processes, several with multi-GB maps), and memory moves slowly.
 * Per project: the disk space its directory takes (`du -x`), refreshed
   every DU_REFRESH_S one directory at a time at idle CPU / IO priority.
-  All 23 project dirs measured 2026-11-02: 70 GB in 4.6 s.
+  All 23 project dirs measured 2026-11-02: 70 GB in 4.6 s. After them,
+  Claude's scratch folders (scratch.py).
 
 The per-session and per-project work only happens while someone is looking
 (a request within DEMAND_S); `touch()` marks demand and wakes the loop.
@@ -28,7 +29,7 @@ from collections import deque
 from pathlib import Path
 from typing import Any
 
-from . import proctree, session_meta, tmux
+from . import proctree, scratch, session_meta, tmux
 
 log = logging.getLogger(__name__)
 
@@ -232,6 +233,8 @@ async def _sizes_pass() -> None:
         if time.monotonic() - _sizes.get(path, (None, -1e9))[1] < DU_REFRESH_S:
             continue
         _sizes[path] = (await _du(path), time.monotonic())
+    if _demanded():
+        await scratch.refresh()
 
 
 def project_size(cwd: str | None) -> int | None:

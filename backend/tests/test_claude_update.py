@@ -185,3 +185,13 @@ def test_a_newer_running_claude_is_left_alone(world):
     _, _, procs = world
     procs["old"] = [_proc(version="2.1.400")]      # the package was downgraded
     assert "old" not in asyncio.run(claude_update.survey())
+
+
+def test_a_session_kept_awake_is_restarted_only_when_asked(world, ready):
+    cfg, restarted, _ = world
+    cfg.sessions.auto_update = True
+    ready["meta"]["awake"] = True
+    asyncio.run(claude_update._pass())
+    assert restarted == [] and claude_update.status("old")["blocked"] is None
+    asyncio.run(claude_update.restart("old", manual=True))
+    assert restarted == ["old"]

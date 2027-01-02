@@ -543,3 +543,79 @@ def test_session_cpu_is_per_core_and_counts_finished_children(monkeypatch):
     tables.append(table(1.0, 19.0))
     assert sysstats._measure_sessions({"s": [1]})["s"]["cpu"] == 150.0  # 1.5 cores, not 150/cores
     sysstats._tree_cpu.clear()
+
+
+# ─── keep awake ───────────────────────────────────────────────────────────
+
+def test_a_session_kept_awake_is_never_idle_stopped(state, monkeypatch):
+    monkeypatch.setattr(lifecycle, "_started", 0.0)
+    old = time.time() - 500 * 3600
+    session_meta.note_created("loop", when=int(old), cwd="/p/loop")
+    session_meta.set_awake("loop", True)
+    stopped = _fake_tick_env(monkeypatch, [_sess("loop", activity=old, created=old),
+                                           _sess("other", activity=old, created=old)], _table(*IDLE))
+    asyncio.run(lifecycle.tick())
+    assert stopped == ["other"]
+    assert lifecycle.status()["loop"]["busy"] is None and lifecycle.status()["loop"]["stops_at"] is None
+
+
+def test_marked_awake_while_the_idle_check_runs(state, monkeypatch):
+    monkeypatch.setattr(lifecycle, "_started", 0.0)
+    old = time.time() - 50 * 3600
+    stopped = _fake_tick_env(monkeypatch, [_sess("x", activity=old, created=old)], _table(*IDLE))
+
+    async def capture(_name):                        # the last look before the stop
+        session_meta.set_awake("x", True)
+        return []
+
+    monkeypatch.setattr(tmux, "capture_screen", capture)
+    asyncio.run(lifecycle.tick())
+    assert stopped == [] and lifecycle.status()["x"]["stops_at"] is None
+
+
+def test_letting_it_sleep_again_starts_the_idle_clock_over(state, monkeypatch):
+    monkeypatch.setattr(lifecycle, "_started", 0.0)
+    old = time.time() - 50 * 3600
+    stopped = _fake_tick_env(monkeypatch, [_sess("x", activity=old, created=old)], _table(*IDLE))
+    lifecycle.restart_idle_clock("x")
+    asyncio.run(lifecycle.tick())
+    assert stopped == []
+    assert lifecycle.status()["x"]["stops_at"] == pytest.approx(time.time() + 120 * 60, abs=5)
+
+
+def test_boot_starts_the_ones_kept_awake_on_top_of_the_counts(state, monkeypatch):
+    cfg = app_config.load()
+    cfg.sessions.boot_sticky, cfg.sessions.boot_other = 1, 0
+    app_config.save(cfg)
+    for i, n in enumerate(["pin", "a1", "a2", "mine"]):
+        session_meta.note_created(n, when=100 + i, cwd=f"/p/{n}")
+    sticky.set_sticky("pin", "/p/pin")
+    for n in ("a1", "a2", "mine"):
+        session_meta.set_awake(n, True)
+    session_meta.mark_stopped("a2", "gone")
+    session_meta.mark_stopped("mine", "stopped")     # the user's own stop stands
+    started: list[str] = []
+
+    async def none():
+        return []
+
+    async def fresh():
+        return int(time.time())
+
+    async def fake_resume(name, capped=True):
+        started.append(name)
+
+    monkeypatch.setattr(tmux, "list_sessions", none)
+    monkeypatch.setattr(tmux, "server_started_at", fresh)
+    monkeypatch.setattr(lifecycle, "resume", fake_resume)
+    asyncio.run(lifecycle.boot_restore())
+    assert sorted(started) == ["a1", "a2", "pin"]
+
+
+def test_awake_survives_a_rename_and_goes_when_forgotten(state):
+    session_meta.note_created("a", when=100, cwd="/p/a")
+    session_meta.set_awake("a", True)
+    session_meta.rename("a", "b")
+    assert session_meta.is_awake("b") and not session_meta.is_awake("a")
+    session_meta.set_awake("b", False)
+    assert "awake" not in session_meta.load()["b"]

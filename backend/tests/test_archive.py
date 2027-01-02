@@ -612,3 +612,13 @@ def test_archived_sessions_are_not_started_at_boot(estate, monkeypatch):
     cfg.sessions.boot_other = 5
     asyncio.run(lifecycle.boot_restore())
     assert "demo" not in started and "other" in started
+
+
+def test_a_project_kept_awake_is_not_archived_by_itself(estate):
+    proj, root, cfg, meta, _ = estate
+    cfg.sessions.archive_other_days = 30
+    _age(proj, 100)
+    assert _look()["demo app"]["due"]
+    meta["demo"]["awake"] = True
+    item = _look()["demo app"]
+    assert not item["due"] and item["auto_days"] == 0 and not item["problems"]      # by hand it still can
