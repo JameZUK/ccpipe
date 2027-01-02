@@ -145,8 +145,25 @@ forged from another site would be worth something, so both need the usual
 auth and CSRF dependencies. The value must be a single command
 (`harness.clean`), every word is quoted before it reaches the shell, and
 it is checked again when read back from `session_meta.json` and
-`config.json`. `GET /api/scratch` only reports sizes and paths, and a
-temp folder that isn't the user's own, or is a link, is skipped.
+`config.json`.
+
+## Scratch clean-up and host checks
+
+These delete files, so what a request can name is narrow. The routes take
+a project and folders, or a temp directory and group names, and accept
+only what ccpipe's own listing has at that moment: no path from a request
+is ever moved or removed as such. Temp folders that aren't the user's own,
+or are links, are skipped, and so is a trash folder others could open.
+Moving is a rename within one filesystem. Deleting stays on one
+filesystem, doesn't follow links, and only ever happens inside the trash.
+
+The request to a running Claude is put in the session's prompt box. It is
+never sent, and never replaces something you typed.
+
+Host checks only read: `systemctl`, `docker system df`, `git status`,
+`du`. Their commands are fixed argument lists, and nothing from a request
+reaches them. `git` runs with `core.fsmonitor` off, so a checkout's own
+configuration can't start a program.
 
 ## Archiving projects
 

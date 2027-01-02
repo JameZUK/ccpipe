@@ -133,6 +133,9 @@ backend/
     harness.py         The command a session is started with (claude, or
                        your own): checked, quoted, run in your shell
     scratch.py         Claude's temporary folders, measured per project
+    scratch_clean.py   cleaning them up: what is in use, the trash, the request to a running Claude
+    host.py            disk space, failed services, reboot due, reclaimable space, unpushed work
+    units.py           services, timers and cron jobs, and the folders they use
     sysstats.py        Host CPU/mem/disk sampler + per-session PSS/CPU,
                        project sizes (du at idle priority)
     proctree.py        /proc process-table snapshot (busy detection,

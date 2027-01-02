@@ -7,6 +7,7 @@ subscription, with its own choices:
 
   ask      questions and permission prompts (on by default)
   done     finished turns (off by default)
+  host     a disk is low or nearly full (on by default; host.py)
   details  the question, or the end of Claude's reply, in the notification
            (on by default); off: only which session, for a lock screen
   open     also while a ccpipe page is on this device's screen, at once
@@ -45,8 +46,8 @@ log = logging.getLogger(__name__)
 
 MAX_SUBS = 50
 LANDING_FRESH_S = 8.0       # the session list checks in every 3 s while on screen
-TTL_S = {"ask": 6 * 3600, "done": 3600, "test": 300}
-URGENCY = {"ask": "high", "done": "normal", "test": "normal"}
+TTL_S = {"ask": 6 * 3600, "done": 3600, "host": 24 * 3600, "test": 300}
+URGENCY = {"ask": "high", "done": "normal", "host": "normal", "test": "normal"}
 # A runaway (a loop of tiny turns) mustn't buzz a phone all day.
 BURST = 20                  # pushes per device …
 BURST_WINDOW_S = 600.0      # … in this long
@@ -60,7 +61,7 @@ FAILING_DROP_S = 7 * 86400
 # without answering, it's pushed to then.
 RECHECK_S = 5.0
 HOLD_S = 30 * 60.0
-DEFAULT_PREFS = {"ask": True, "done": False, "details": True, "open": False}
+DEFAULT_PREFS = {"ask": True, "done": False, "host": True, "details": True, "open": False}
 # The VAPID "sub" (a contact for the push service) when the page's origin
 # isn't https.
 FALLBACK_SUBJECT = "https://github.com/JameZUK/ccpipe"
@@ -319,6 +320,24 @@ async def send_test(endpoint: str) -> webpush.Result:
     if sub is None:
         return webpush.Result(0, detail="this device isn't subscribed")
     return await _send(sub, None, "test")
+
+
+async def host(title: str, body: str, *, urgent: bool = False) -> None:
+    """Something about the machine, to every device that wants to know. To
+    those with ccpipe on screen too: only the session list shows it."""
+    with _lock:
+        subs = [s for s in _load()["subs"] if _prefs(s.get("prefs"))["host"]]
+    if not subs:
+        return
+    payload = {"title": _clip_bytes(title, 300), "body": _clip_bytes(body, 1500), "tag": "ccpipe-host",
+               "session": "", "level": "host"}
+    log.info("push: %s → %d device(s)", title, len(subs))
+
+    async def one(sub: dict[str, Any]) -> None:
+        result = await webpush.send(vapid(), _subject(sub), sub, payload, ttl=TTL_S["host"],
+                                    urgency="high" if urgent else URGENCY["host"], topic="host")
+        await asyncio.to_thread(_record, sub["id"], result)
+    await asyncio.gather(*(one(s) for s in subs), return_exceptions=True)
 
 
 _recent: dict[str, collections.deque[float]] = {}

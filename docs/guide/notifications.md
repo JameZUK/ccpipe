@@ -134,7 +134,8 @@ device.
   nothing is sent.
 
 Each device chooses what it's told: questions and permission prompts (on
-by default), finished turns (off by default), and whether the notification
+by default), finished turns (off by default), low disk space on the
+machine ccpipe runs on (on by default), and whether the notification
 shows the question or the reply, or only which session (for a lock
 screen). **Send a test** checks the path end to end. Settings lists every
 device that has push on, and **Remove** turns it off for a device you no
@@ -182,6 +183,10 @@ touches Claude's login or Anthropic.
   Sound on plays the chime.
 - **Push** is this device's subscription. Its choices are kept on the
   server with it.
+- **When disk space runs low** is a push of its own: once when a disk gets
+  low, once more when it is nearly full, with what grew most. It comes
+  again only after there was clearly more space in between. See
+  [what needs looking after](status.md#what-needs-looking-after).
 - **Also while ccpipe is open here** sends this device its notifications
   even while ccpipe is on its screen, straight away, so their sound can
   stand in for the page's (for an iPad, above). It's off by default: the

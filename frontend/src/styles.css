@@ -635,6 +635,7 @@ a:hover { color: var(--fg); }
 }
 
 .btn--ghost { background: transparent; }
+.btn--danger { border-color: var(--critical); color: var(--critical); }
 
 /* ─── Session Picker: toolbar ──────────────────────────────────────────── */
 
@@ -762,6 +763,55 @@ a:hover { color: var(--fg); }
   .picker__sort { flex: 1; min-width: 0; }
   .picker__sort__select { flex: 1; min-width: 0; }
 }
+
+/* ─── Landing page: the host line (host-line.ts) ──────────────────────── */
+
+.host { margin: var(--s-1) 0 var(--s-2); min-width: 0; }
+.host[hidden] { display: none; }
+.host__bar {
+  display: flex; align-items: center; gap: var(--s-2); width: 100%; min-width: 0;
+  padding: var(--s-2); border: 1px solid var(--border); border-radius: var(--radius-md);
+  background: transparent; color: var(--fg-dim); font: inherit; font-size: var(--t-xs); text-align: left; cursor: pointer;
+}
+.host__bar:hover, .host__bar:focus-visible { border-color: var(--border-strong); }
+.host__dot { flex-shrink: 0; width: 0.5rem; height: 0.5rem; border-radius: 50%; background: var(--ok); }
+.host[data-level="warn"] .host__dot { background: var(--accent); }
+.host[data-level="bad"] .host__dot { background: var(--critical); }
+.host[data-level="warn"] .host__bar, .host[data-level="bad"] .host__bar { color: var(--fg); }
+.host[data-level="bad"] .host__bar { border-color: var(--critical); }
+.host__text { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.host__more { flex-shrink: 0; color: var(--fg-dim); text-decoration: underline; text-underline-offset: 2px; }
+.host__details {
+  display: flex; flex-direction: column; gap: var(--s-2); min-width: 0;
+  padding: var(--s-3) var(--s-2); border: 1px solid var(--border); border-top: 0;
+}
+.host__details[hidden] { display: none; }
+.host__alerts { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: var(--s-3); }
+.host__title { margin: var(--s-2) 0 0; font-size: var(--t-xs); font-weight: 600; color: var(--fg-dim); }
+.host__row { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0.15rem var(--s-2); font-size: var(--t-xs); min-width: 0; }
+.host__num { min-width: 4.5rem; font-variant-numeric: tabular-nums; }
+.host__name { overflow-wrap: anywhere; }
+.host__dim { color: var(--fg-dim); font-size: var(--t-xs); }
+.host__cmd {
+  font-size: var(--t-xs); overflow-wrap: anywhere; user-select: all;
+  padding: 0 0.35rem; border: 1px solid var(--border); border-radius: var(--radius-sm);
+}
+.host__foot { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s-2); }
+.host__btn { align-self: flex-start; font-size: var(--t-xs); min-height: 0; padding: 0.2rem var(--s-2); }
+@media (pointer: coarse) { .host__btn { min-height: 2.25rem; } }
+
+/* ─── Cleaning up scratch space (scratch-dialog.ts) ───────────────────── */
+
+.scratch-pick { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: var(--s-2); }
+.scratch-pick__item { border-top: 1px solid var(--border); padding-top: var(--s-2); min-width: 0; }
+.scratch-pick__row { display: flex; align-items: flex-start; gap: var(--s-2); cursor: pointer; }
+/* With "all", a click selects the path and the browser then doesn't tick the box. */
+.scratch-pick__row .scratch__path { user-select: text; margin-bottom: 0; }
+.scratch-pick__row > input { flex-shrink: 0; margin-top: 0.15rem; }
+.scratch-pick__text { display: flex; flex-direction: column; gap: 0.15rem; min-width: 0; font-size: var(--t-sm); }
+.scratch-pick__ask { margin: var(--s-1) 0 0 1.6rem; font-size: var(--t-xs); padding: 0.2rem var(--s-2); }
+.scratch-pick__no { color: var(--critical); font-size: var(--t-xs); overflow-wrap: anywhere; }
+.scratch-pick__note { color: var(--fg-dim); font-size: var(--t-xs); overflow-wrap: anywhere; }
 
 /* ─── Session Picker: new-session panel ───────────────────────────────── */
 

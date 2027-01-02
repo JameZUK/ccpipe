@@ -11,6 +11,7 @@ import { apiJson } from "./api";
 import { openArchiveDialog, problemCards, type ArchiveProblem } from "./archive-dialog";
 import { h } from "./dom";
 import { deviceClass } from "./mobile";
+import { openLooseDialog, openScratchDialog } from "./scratch-dialog";
 import { STATS_INTERVALS, fmtBytes, loadStatsPrefs, saveStatsPrefs, type StatsPrefs } from "./sysviz";
 
 interface SessionsConfig {
@@ -59,9 +60,10 @@ interface ArchiveOverview { available: boolean; configured: boolean; destination
   keep_days: number; items: ArchiveItem[]; recent: ArchiveEvent[] }
 interface ScratchPlace { path: string; kind: string; owner: string | null; bytes: number; newest: number | null }
 interface ScratchProject { project: string; path: string | null; name: string | null; sessions: string[];
-  bytes: number; newest: number | null; places: ScratchPlace[] }
+  bytes: number; newest: number | null; places: ScratchPlace[]; ask?: string | null }
 interface ScratchOverview { measured_at: number | null; total: number; projects: ScratchProject[];
-  loose: Array<{ path: string; bytes: number }> }
+  loose: Array<{ path: string; bytes: number }>;
+  trash?: Array<{ id: string; label: string; at: number; until: number; bytes: number | null; deleting: boolean }> }
 interface GitInfo { head: string | null; branch: string | null; uncommitted: boolean;
   remotes: Record<string, string>; last_commit: string | null }
 interface ArchiveDetails {
@@ -592,17 +594,28 @@ export function buildArchiveSection(): HTMLElement {
 }
 
 // "scratch space" (Sessions tab): how much disk Claude's temporary files
-// take, per project, and where the biggest of them are. Only shown: nothing
-// here deletes anything.
+// take, per project, where the biggest of them are, and cleaning them up
+// (scratch-dialog.ts); then what is in the trash.
 export function buildScratchSection(): HTMLElement {
   const { sec, rows } = section("scratch space");
   const summary = h("p", "modal__note", "loading\u2026");
   const list = h("div", "arch");
+  const trash = h("div", "arch__recent");
+  const status = h("p", "modal__status");
+  // To a session from here: the landing page's own address for it.
+  const openSession = (name: string): void => { location.assign(`/?open=${encodeURIComponent(name)}`); };
+  const btn = (label: string, run: () => void): HTMLButtonElement => {
+    const b = h("button", "btn", label);
+    b.type = "button";
+    b.addEventListener("click", run);
+    return b;
+  };
   rows.replaceWith(h("p", "modal__note",
     "What Claude put in its temporary folders while working on a project: outside the project's own directory, "
-    + "and not part of its \u201cdisk\u201d figure."), summary, list);
+    + "and not part of its \u201cdisk\u201d figure."), summary, list, trash, status);
 
-  const entry = (name: string, chips: string[], meta: string, bytes: number, places: ScratchPlace[]): HTMLElement => {
+  const entry = (name: string, chips: string[], meta: string, bytes: number, places: ScratchPlace[],
+                 action: HTMLButtonElement | null): HTMLElement => {
     const el = h("div", "arch__item");
     const line = h("div", "arch__row");
     const main = h("div", "arch__main");
@@ -610,6 +623,7 @@ export function buildScratchSection(): HTMLElement {
     title.append(h("span", undefined, name), ...chips.map((c) => h("span", "arch__chip", c)));
     main.append(title, h("div", "arch__meta", meta));
     line.append(main, h("span", "scratch__size", fmtBytes(bytes)));
+    if (action) line.append(action);
     el.append(line);
     if (places.length) {
       const more = h("details", "scratch__more");
@@ -623,19 +637,60 @@ export function buildScratchSection(): HTMLElement {
     return el;
   };
 
-  void apiJson<ScratchOverview>("/api/scratch").then((o) => {
-    if (o.measured_at === null) {
-      summary.textContent = "Not measured yet: that happens every 15 minutes while the session list is open.";
-      return;
+  const act = async (id: string, what: "restore" | "delete"): Promise<void> => {
+    status.textContent = "";
+    status.classList.remove("modal__status--error");
+    try {
+      const r = await apiJson<{ left?: string[] }>(`/api/scratch/trash/${id}/${what}`, { method: "POST", body: "{}" });
+      if (r.left?.length) status.textContent = `Still in the trash, as something new has its place: ${r.left.join(", ")}`;
+    } catch (err) {
+      status.textContent = (err as Error).message;
+      status.classList.add("modal__status--error");
     }
-    summary.textContent = `${fmtBytes(o.total)} in all, measured ${when(o.measured_at)}.`;
+    await refresh();
+  };
+  const refresh = async (): Promise<void> => {
+    let o: ScratchOverview;
+    try { o = await apiJson<ScratchOverview>("/api/scratch"); } catch { sec.hidden = true; return; }   // an older backend
+    list.replaceChildren();
+    trash.replaceChildren();
+    summary.textContent = o.measured_at === null
+      ? "Not measured yet: that happens every 15 minutes while the session list is open."
+      : `${fmtBytes(o.total)} in all, measured ${when(o.measured_at)}.`;
     for (const p of o.projects) {
       const meta = [p.path ?? "", p.newest ? `last changed ${when(p.newest)}` : ""].filter(Boolean).join(" \u00b7 ");
-      list.append(entry(p.name ?? "conversations that no longer exist", p.sessions, meta, p.bytes, p.places));
+      const name = p.name ?? "conversations that are no longer here";
+      list.append(entry(name, p.sessions, meta, p.bytes, p.places, p.bytes < 2 ** 20 ? null
+        : btn(p.ask ? "ask Claude\u2026" : "clean up\u2026", () => {
+          openScratchDialog({ project: p.project, name }, openSession, () => { void refresh(); });
+        })));
     }
     for (const l of o.loose) {
-      list.append(entry("other temporary files", [], `${l.path} \u00b7 left by programs, not in a Claude folder`, l.bytes, []));
+      list.append(entry("other temporary files", [], `${l.path} \u00b7 left by programs, not in a Claude folder`, l.bytes, [],
+        btn("clean up\u2026", () => openLooseDialog(l.path, openSession, () => { void refresh(); }))));
     }
-  }).catch(() => { sec.hidden = true; });         // an older backend
+    if (o.trash?.length) {
+      trash.append(h("h4", "arch__recent-title", "trash"));
+      for (const t of o.trash) {
+        const line = h("div", "arch__row");
+        const main = h("div", "arch__main");
+        main.append(h("div", "arch__name", t.label),
+          h("div", "arch__meta", t.deleting ? "being deleted" : `deleted for good ${when(t.until)}`));
+        line.append(main, h("span", "scratch__size", fmtBytes(t.bytes ?? 0)));
+        if (!t.deleting) {
+          const buttons = h("div", "arch__buttons");
+          const del = btn("delete now", () => {
+            if (del.classList.contains("btn--danger")) { void act(t.id, "delete"); return; }
+            del.classList.add("btn--danger");
+            del.textContent = "delete for good?";
+          });
+          buttons.append(btn("restore", () => { void act(t.id, "restore"); }), del);
+          line.append(buttons);
+        }
+        trash.append(line);
+      }
+    }
+  };
+  void refresh();
   return sec;
 }

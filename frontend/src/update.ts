@@ -42,6 +42,8 @@ const BUSY_SELECTOR = [
   ".sess__rename", ".select-view", ".file-viewer",
   // The status and ping drop-downs: the ping's readings live only in the page.
   ".sysmeter-pop",
+  // The host line's details, perhaps with a command being copied.
+  ".host__bar[aria-expanded='true']",
 ].join(",");
 
 type BusyCheck = () => boolean;

@@ -21,7 +21,7 @@ other programs' temporary files: shown as one figure, tied to no project.
 
 Sizes come from one ``du`` at idle CPU and disk priority, at most every
 REFRESH_S and only while someone is looking (sysstats.py calls
-``refresh``). This module only reads.
+``refresh``). This module only reads; scratch_clean.py cleans up.
 """
 from __future__ import annotations
 
@@ -50,6 +50,7 @@ _NUMBER = re.compile(r"^\d{12}$")
 _CWD_RE = re.compile(rb'"cwd":\s*"((?:[^"\\]|\\.)*)"')
 # Shared by everyone on the machine: what is in them isn't Claude's.
 _SHARED_TMP = ("/tmp", "/var/tmp", "/private/tmp", "/dev/shm")
+TRASH = f".ccpipe-trash-{os.getuid()}"     # in a temp directory: scratch_clean.py
 OTHER = ""                           # the group of folders whose conversation is gone
 
 
@@ -236,11 +237,32 @@ async def refresh(force: bool = False) -> None:
     sizes = await _du([p.path for p in places])
     for p in places:
         p.bytes, p.newest = sizes.get(p.path, (None, None))
-    loose = await _du(own_tmp, f"--exclude=claude-{os.getuid()}")
+    loose = await _du(own_tmp, f"--exclude=claude-{os.getuid()}", f"--exclude={TRASH}")
     _places = places
     _loose = {path: size for path, (size, _when) in loose.items()}
     _cwds = cwds
     _measured_at = time.time()
+
+
+def places() -> list[Place]:
+    """As last measured."""
+    return list(_places)
+
+
+def loose() -> dict[str, int]:
+    """temp directory → what other programs have in it, as last measured."""
+    return dict(_loose)
+
+
+def cwd_of(project: str) -> str | None:
+    """The directory a project folder stands for, where that is known."""
+    return _cwds.get(project)
+
+
+def name_of(project: str) -> str | None:
+    """What to call a project folder; None for the conversations that are gone."""
+    cwd = _cwds.get(project)
+    return os.path.basename(cwd) if cwd else project or None
 
 
 def usage(cwd: str | None) -> int | None:
@@ -268,7 +290,7 @@ def overview() -> dict[str, Any]:
         cwd = _cwds.get(project)
         projects.append({
             "project": project, "path": cwd,
-            "name": os.path.basename(cwd) if cwd else project or None,
+            "name": name_of(project),
             "sessions": sorted(sessions.get(project, [])) if project else [],
             "bytes": size,
             "newest": max((p.newest or 0 for p in places if p.bytes), default=0) or None,

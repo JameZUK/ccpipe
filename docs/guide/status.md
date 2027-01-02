@@ -33,6 +33,29 @@ switched off stops asking the server too.
   <img src="../screenshots/Mobile-Status.jpg" width="220" alt="The status pop-up opened from the four-bar meter: a key naming the cpu, mem, disk and plan bars and their colours, CPU and memory graphs, disk use, the Claude plan's 5-hour, weekly and per-model meters with their reset times and pace ticks, usage credits, and this session's memory, CPU, project size and context fill">
 </p>
 
+## What needs looking after
+
+The line under those figures says what this machine needs: *disk nearly
+full · 1 service failed · reboot needed*. Press it for the details, each
+with the command to copy. ccpipe runs none of them.
+
+- **Disk low** below 10% or 20 GB free, whichever is less, and **nearly
+  full** below 5% or 10 GB. It names what grew most since about a day
+  before. It can also be [pushed to your phone](notifications.md).
+- **Services that failed**, yours and the system's. If one uses a project
+  that is in the archive, it says so.
+- **Reboot needed**, when an update has replaced the kernel that is
+  running.
+- **Could be given back**: unused Docker images and build cache,
+  downloaded packages, big folders in `~/.cache`, the system's log.
+- **Work that exists only on this machine**: projects with uncommitted
+  changes, unpushed commits or no remote.
+
+**Ignore** hides an alert until you bring it back. A full disk can't be
+ignored. The lists are measured every 6 hours, or when you press **check
+again**. With *system status* switched off on the landing page, the line
+only shows when something is urgent.
+
 ## The connection
 
 The coloured dot and the ping beside it show how the connection to

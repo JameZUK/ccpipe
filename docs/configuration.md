@@ -376,6 +376,42 @@ looking at the list (`backend/ccpipe/scratch.py`; `GET /api/scratch`):
 
 These are internals of Claude Code and can change with an update.
 
+**Cleaning up** (`backend/ccpipe/scratch_clean.py`; what you see is in
+[the guide](guide/sessions.md#cleaning-it-up)). Every request looks again
+before it moves anything, and one folder that can't go stops all of it.
+Refused:
+
+- everything of a project (its worktrees and subfolders included) where a
+  Claude is running or has an unfinished background session;
+- a folder that a process is in, has open, runs from, or names in its
+  arguments or environment; that a container, mount, service, timer or
+  cron job uses; or in which anything changed in the last 24 hours;
+- the folder of a background session Claude still lists, and Claude
+  Code's own (`bundled-skills` and the like).
+
+Other programs' files count only in a temp directory of your own, never
+in `/tmp` or `/var/tmp` themselves. They have to be a week old, in use by
+nothing and not named in a running Claude's conversation. They are
+grouped by name without the random part (`build-x7f…` → `build-*`), and
+ccpipe searches the code of the projects it knows for that name. A group
+that a busy project's code makes is refused.
+
+The trash is `.ccpipe-trash-<uid>` in the same temp directory, or
+`~/.local/state/ccpipe/scratch-trash/` for background sessions' folders.
+Each entry says in `entry.json` where its folders came from, and is
+deleted after 7 days.
+
+### Host checks
+
+The line on the landing page (`backend/ccpipe/host.py`, `GET /api/host`;
+[the guide](guide/status.md#what-needs-looking-after)). Every minute:
+free space of the disks that hold `/`, your home, the temp directories and
+ccpipe's state, and `systemctl list-units --failed` for the system and
+for you. Every 6 hours, or on **check again**: the size of each project,
+its scratch files and the folders in `~/.cache`; `docker system df`; the
+state of each git checkout (read from what was last fetched: nothing is
+fetched). It only reads. The commands it shows are for you to run.
+
 ### Archiving projects
 
 A project nobody has used for a while can be moved off the local disk
@@ -387,8 +423,11 @@ a directory on another disk or a mounted network share (ccpipe needs GNU
 
 1. It is looked at first. Something using it (a session, a process, a
    running container), a filesystem mounted inside it, git worktrees
-   that tie it to another checkout, or parts ccpipe's user can't read or
-   remove stop it; see "When it can't" below.
+   that tie it to another checkout, a service running from it, or parts
+   ccpipe's user can't read or remove stop it; see "When it can't" below.
+   A timer or cron job that starts something in it is something to know:
+   it would fail each time while the project is archived. The nightly
+   pass leaves such a project alone.
 2. Its files are packed (`tar` + `zstd`) straight into the archive
    directory. Claude's conversations for it (`~/.claude/projects/…`) go
    into a second archive next to it.
@@ -584,7 +623,7 @@ turns them on in Settings → Notifications. Then:
 Per device, and kept in that browser: the chime and the spoken name,
 each for questions and for finished turns. Per device but kept on the
 server with its subscription: whether it's pushed questions, finished
-turns, and the question or reply text.
+turns, low disk space, and the question or reply text.
 
 ## Where state lives
 
@@ -616,6 +655,10 @@ turns, and the question or reply text.
   pane; files untouched for 8 days are removed. `0700`.
 - `~/.local/state/ccpipe/plan-usage/` — where `claude -p /usage` runs,
   and `usage.json`, its last reading and the retry state. `0700`.
+- `~/.local/state/ccpipe/host.json` — sizes of the last 30 days (for what
+  grew most), which disk levels were pushed, and ignored alerts.
+- `~/.local/state/ccpipe/scratch_trash.json` — where there are trash
+  folders of cleaned-up scratch files.
 - `~/.local/state/ccpipe/sticky_sessions.json` — `{name: {cwd}}` map
   of sticky sessions. Override the path with `CCPIPE_STICKY_FILE`.
 - `~/.local/state/ccpipe/session_meta.json` — every remembered session:

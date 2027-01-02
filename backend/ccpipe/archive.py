@@ -74,7 +74,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from . import session_meta, sticky, tmux
+from . import session_meta, sticky, tmux, units
 from .paths import claude_project_dir, state_dir
 
 log = logging.getLogger(__name__)
@@ -794,6 +794,7 @@ class _Snapshot:
     containers: list[tuple[str, str, list[tuple[str, bool]]]]
     mounts: list[str]
     at: float
+    units: list[units.Unit] = field(default_factory=list)      # services, timers, cron jobs
 
 
 _snap: _Snapshot | None = None
@@ -833,7 +834,7 @@ def _look_around() -> _Snapshot:
                     containers.append((name.lstrip("/"), state, [(src, rw == "true") for rw, _, src in mounts if src]))
         except (OSError, subprocess.SubprocessError, ValueError):
             pass                                      # Docker can't be asked: not a reason to refuse
-    return _Snapshot(procs, containers, [mp for mp, _t, _src in _mount_table()], time.monotonic())
+    return _Snapshot(procs, containers, [mp for mp, _t, _src in _mount_table()], time.monotonic(), units.look())
 
 
 def git_links(path: str) -> Problem | None:
@@ -890,10 +891,27 @@ def _busy_all(path: str, snap: _Snapshot) -> list[Problem]:
         if above is not None and state == "running":
             out.append(Problem("container", f"The running Docker container {name} can use it: it mounts {_short(above)}.",
                                "If it works on this project, stop it first.", level="note"))
+    out += [_unit_problem(u, used, path) for u in snap.units if (used := u.uses(path))]
     link = git_links(path)
     if link:
         out.append(link)
     return out
+
+
+def _unit_problem(u: units.Unit, used: str, path: str) -> Problem:
+    what = "the folder itself" if used == path else os.path.relpath(used, path)
+    sc = "systemctl --user" if u.scope == "user" else "sudo systemctl"
+    about = f"{u.description}. " if u.description and u.description != u.name else ""
+    if u.scope == "cron":
+        return Problem("timer", "A cron job uses it.", "While the project is archived it will fail each time. To take "
+                       "it out first:", f"It uses {what}: {u.name[:200]}", "crontab -e", "note")
+    if u.running:
+        return Problem("service", f"The service {u.name} is running from it.", "Switch it off first:",
+                       f"{about}It uses {what}.", f"{sc} disable --now {shlex.quote(u.name)}")
+    starter = u.triggers[0] if u.triggers else u.name
+    return Problem("timer", f"{starter} starts something in it.",
+                   "While the project is archived that will fail each time. To switch it off first:",
+                   f"{about}It uses {what}.", f"{sc} disable --now {shlex.quote(starter)}", "note")
 
 
 def _busy(path: str, snap: _Snapshot) -> Problem | None:

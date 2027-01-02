@@ -40,6 +40,8 @@ import { pushCovers, tidyNotifications } from "./push";
 import { bar, fmtBytes, loadStatsPrefs, onStatsPrefs } from "./sysviz";
 import { openArchiveDialog } from "./archive-dialog";
 import { harnessPicker, openHarnessDialog } from "./harness";
+import { mountHostLine } from "./host-line";
+import { openScratchDialog } from "./scratch-dialog";
 // `./settings` is dynamically imported in the gear click handler so it
 // stays out of the session-picker chunk.
 
@@ -543,6 +545,8 @@ export function renderSessionPicker(
   // CPU / memory / disk with history (syspanel.ts); can be hidden in Settings.
   const sysPanel = mountSysPanel();
   cleanups.push(() => sysPanel.dispose());
+  const hostLine = mountHostLine();
+  cleanups.push(() => hostLine.dispose());
   cleanups.push(onStatsPrefs((p) => { statsPrefs = p; render(false); }));
 
   // Why the terminal we came from closed (main.ts onSessionGone), shown
@@ -559,7 +563,7 @@ export function renderSessionPicker(
     noticeBox.append(h("span", "picker__notice__text", notice), close);
   }
 
-  inner.append(hero, sysPanel.el, toolbar, noticeBox, create, errBox, thead, list);
+  inner.append(hero, sysPanel.el, hostLine.el, toolbar, noticeBox, create, errBox, thead, list);
   frame.append(inner);
   root.append(frame);
 
@@ -933,6 +937,15 @@ export function renderSessionPicker(
       openHarnessDialog(s.name, s.harness, { running: !stopped, elsewhere: s.elsewhere }, () => { void load("full"); });
     });
 
+    const scratchItem = menuItem("clean up scratch\u2026");
+    scratchItem.title = `${fmtBytes(s.scratch ?? 0)} of temporary files outside the project directory`;
+    scratchItem.addEventListener("click", (e) => {
+      e.stopPropagation();
+      closeMenu();
+      openScratchDialog({ cwd: s.cwd ?? "", name: s.name }, onPick, () => { void load("full"); });
+    });
+    const scratchItems = s.cwd && (s.scratch ?? 0) >= 50 * 2 ** 20 ? [scratchItem] : [];
+
     if (stopped) {
       const resumeItem = menuItem("resume");
       resumeItem.title = stopped.shell
@@ -941,7 +954,7 @@ export function renderSessionPicker(
           ? "Start it again in its directory, on the conversation it was on"
           : "Start it again in its directory, on that directory's latest conversation";
       resumeItem.addEventListener("click", (e) => { e.stopPropagation(); closeMenu(); void resumeAndOpen(s.name); });
-      menu.append(resumeItem, commandItem);
+      menu.append(resumeItem, commandItem, ...scratchItems);
       // Only to take it off: a stopped session isn't awake.
       if (s.awake) menu.append(awakeItem);
       const arch = stopped.archive;
@@ -989,7 +1002,7 @@ export function renderSessionPicker(
       const stopItem = confirmItem("stop",
         "Stop its processes to free memory; it stays listed and resumes (same conversation) when opened",
         () => apiJson(`/api/sessions/${enc}/stop`, { method: "POST" }));
-      menu.append(openItem, renameItem, stickyItem, awakeItem, commandItem);
+      menu.append(openItem, renameItem, stickyItem, awakeItem, commandItem, ...scratchItems);
       if (s.priority) {
         const toBackground = s.priority !== "background";
         const prioItem = menuItem(toBackground ? "run in background" : "run normally");

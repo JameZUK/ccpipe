@@ -270,8 +270,30 @@ longer exist* are left-overs whose project can't be told any more, and
 *other temporary files* is what other programs left in your own temp
 directory.
 
-ccpipe only measures, every 15 minutes while the list is open. It
-deletes nothing.
+It is measured every 15 minutes while the list is open.
+
+### Cleaning it up
+
+*Clean up scratch…* in a session's **⋮** menu (from 50 MB), or the button
+beside a project in Settings. What you get depends on who can judge:
+
+- **Claude is running in the project.** Only it knows what it still needs,
+  so ccpipe removes nothing. It puts a request in the session's prompt
+  box: list what could go, with sizes, and wait for your OK. Read it,
+  change it if you like, and send it. Nothing is deleted until you agree.
+- **Nothing is running there.** You get a list of folders to pick from.
+  A folder can't be picked while something uses it (a program, a
+  container, a timer), or if anything in it changed in the last 24 hours.
+  Folders with something to know, such as a git checkout inside or a
+  session that resumes that conversation, aren't picked for you.
+- **Other temporary files** are grouped by what made them, and only those
+  untouched for a week are listed. Tools a project runs can leave
+  gigabytes here. If Claude is running in that project, they are left to
+  it, and the request above names them.
+
+**Move to trash** keeps them for 7 days, listed at the bottom of *scratch
+space* with **restore** and **delete now**. The disk space comes back when
+they are deleted. **Delete now** skips the trash.
 
 ## Tiles
 

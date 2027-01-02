@@ -635,13 +635,6 @@ async def set_harness_endpoint(name: str, body: HarnessBody) -> dict[str, str | 
     return {"harness": command}
 
 
-@router.get("/api/scratch", dependencies=[AuthDep, SameOriginDep])
-async def scratch_overview() -> dict[str, Any]:
-    """How much disk Claude's temporary files take, per project."""
-    sysstats.touch()
-    return await asyncio.to_thread(scratch.overview)
-
-
 @router.post("/api/sessions/{name}/awake", dependencies=[AuthDep, CsrfDep])
 async def set_awake_endpoint(name: str, body: AwakeBody) -> dict[str, bool]:
     """Keep a session awake (never idle-stopped, restarted for an update or

@@ -161,13 +161,13 @@ def _subscribe(dev: Device, device="phone", **prefs):
 def test_subscriptions_are_kept_private_and_renewed(store):
     import os
     a = _subscribe(Device())
-    assert a["prefs"] == {"ask": True, "done": False, "details": True, "open": False}
+    assert a["prefs"] == {"ask": True, "done": False, "host": True, "details": True, "open": False}
     assert a["host"] == "updates.push.services.mozilla.com" and "endpoint" not in a
     # The same device with a new endpoint replaces its old one, keeping its id.
     b = _subscribe(Device(MOZ + "new"), done=True)
     assert b["id"] == a["id"] and len(notify.subscriptions()) == 1
     assert notify.set_prefs(MOZ + "new", {"ask": False})["prefs"] == {"ask": False, "done": True, "details": True,
-                                                                       "open": False}
+                                                                       "open": False, "host": True}
     assert os.stat(store / "push.json").st_mode & 0o777 == 0o600
     # The browser renewed it (the service worker knows only the old endpoint).
     c = notify.subscribe(MOZ + "renewed", b64u(webpush._public_bytes(ec.generate_private_key(
@@ -426,7 +426,7 @@ def test_routes(client, monkeypatch):
                        json={**body, "endpoint": "https://127.0.0.1/"}).status_code == 400
     assert client.post("/api/push/prefs", headers=H,
                        json={"endpoint": dev.endpoint, "prefs": {"details": False, "open": True}}).json()["prefs"] == {
-        "ask": True, "done": True, "details": False, "open": True}
+        "ask": True, "done": True, "host": True, "details": False, "open": True}
     assert client.post("/api/push/config", headers=H, json={"push_wait_s": 120}).json() == {"push_wait_s": 120}
     assert client.post("/api/push/config", headers=H, json={"push_wait_s": 5000}).status_code == 422
     sends = []

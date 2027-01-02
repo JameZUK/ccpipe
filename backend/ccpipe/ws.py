@@ -417,6 +417,14 @@ def _spawn(coro: Awaitable[Any]) -> None:
     task.add_done_callback(_draft_sends.discard)
 
 
+def set_draft(session: str, text: str) -> None:
+    """Put *text* in the session's prompt box, on every page that has it
+    open, and for the next one to open it."""
+    stored = drafts.put(session, text)
+    for peer in list(_draft_peers.get(session, ())):
+        _spawn(peer.send_json({"type": "draft", "text": stored}))
+
+
 # ─── What needs you (attention.py) ────────────────────────────────────────
 # Every open page is told what needs you in every session: {"type":
 # "attention", "items": […], "new": [ids just started]}. The page shows the

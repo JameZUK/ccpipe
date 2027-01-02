@@ -40,10 +40,10 @@ function row(label: string, hint: string, control: HTMLElement): HTMLLabelElemen
 }
 
 function loadWant(): PushPrefs {
-  const d: PushPrefs = { ask: true, done: false, details: true, open: false };
+  const d: PushPrefs = { ask: true, done: false, details: true, open: false, host: true };
   try {
     const raw = JSON.parse(localStorage.getItem(WANT_KEY) || "{}");
-    for (const k of ["ask", "done", "details", "open"] as const) if (typeof raw[k] === "boolean") d[k] = raw[k];
+    for (const k of ["ask", "done", "details", "open", "host"] as const) if (typeof raw[k] === "boolean") d[k] = raw[k];
   } catch { /* defaults */ }
   return d;
 }
@@ -147,6 +147,9 @@ export function buildNotifySection(): HTMLElement {
   const openRow = row("Also while ccpipe is open here",
     "at once, with the notification's sound · for an iPad, where the page's own sound stops "
     + "your music (turn off Sound and Say it above)", openHere);
+  const hostPush = checkbox(want.host !== false, "Push when a disk is nearly full");
+  const hostRow = row("When disk space runs low", "once when it gets low, once more when it is nearly full, with what grew most",
+    hostPush);
   const wait = h("select", "select");
   for (const [v, label] of WAITS) {
     const o = h("option", undefined, label);
@@ -157,7 +160,7 @@ export function buildNotifySection(): HTMLElement {
     "in case you answer it there · for every device", wait);
   const devices = h("div", "notify-devices");
   const status = h("span", "modal__status");
-  pushSec.append(pushHead, pushState_, detailsRow, openRow, waitRow, devices, status);
+  pushSec.append(pushHead, pushState_, detailsRow, openRow, hostRow, waitRow, devices, status);
   sec.append(pushSec);
 
   const setStatus = (msg: string, error = false): void => {
@@ -212,6 +215,7 @@ export function buildNotifySection(): HTMLElement {
     for (const b of Object.values(pushBoxes)) b.disabled = !support.ok;
     details.disabled = !support.ok;
     openHere.disabled = !support.ok;
+    hostPush.disabled = !support.ok;
   };
 
   const refresh = async (): Promise<void> => {
@@ -235,6 +239,7 @@ export function buildNotifySection(): HTMLElement {
         pushBoxes.done.checked = me.prefs.done;
         details.checked = me.prefs.details;
         openHere.checked = me.prefs.open;
+        hostPush.checked = me.prefs.host !== false;
         saveWant(me.prefs);
       }
       paintDevices(st.devices);
@@ -266,6 +271,12 @@ export function buildNotifySection(): HTMLElement {
     w.open = openHere.checked;
     saveWant(w);
     void savePushPrefs({ open: openHere.checked });
+  });
+  hostPush.addEventListener("change", () => {
+    const w = loadWant();
+    w.host = hostPush.checked;
+    saveWant(w);
+    void savePushPrefs({ host: hostPush.checked });
   });
   wait.addEventListener("change", async () => {
     try {
